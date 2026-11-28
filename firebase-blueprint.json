@@ -338,6 +338,89 @@
         }
       },
       "required": ["ownerId", "title", "message", "alertType", "severity", "dueDate", "isRead", "pushEnabled", "relatedDocId", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "Attendance Record",
+      "description": "Employee QR Code and biometric attendance record with server and ISO timestamps.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tenantId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "employeeId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "employeeMatricule": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "employeeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "position": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "projectName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "checkInTime": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "checkOutTime": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "eventType": {
+          "type": "string",
+          "enum": ["check_in", "break_start", "break_end", "check_out"]
+        },
+        "validationMethod": {
+          "type": "string",
+          "enum": ["qr_code", "fingerprint", "face"]
+        },
+        "qrBadgePayload": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "biometricHash": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "enum": ["present", "late", "on_break", "completed"]
+        },
+        "timestampIso": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "tenantId", "employeeId", "employeeMatricule", "employeeName", "position", "projectName", "date", "checkInTime", "eventType", "validationMethod", "qrBadgePayload", "biometricHash", "status", "timestampIso", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -370,6 +453,12 @@
         "$ref": "#/entities/SmartAlert"
       },
       "description": "Automated client email alerts and push notifications for deadlines, milestones, and invoices."
+    },
+    "/attendance_records/{recordId}": {
+      "schema": {
+        "$ref": "#/entities/AttendanceRecord"
+      },
+      "description": "QR Code and biometric employee attendance records with certified timestamps."
     }
   }
 }

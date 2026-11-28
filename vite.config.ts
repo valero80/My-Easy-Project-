@@ -78,7 +78,11 @@ export default defineConfig(() => {
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 15 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,jpg,svg,json}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,json}'],
+          navigateFallbackDenylist: [/^\/api\//, /^\/@/, /^\/src\//, /^\/node_modules\//],
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
           runtimeCaching: [
             {
               urlPattern: /\/offline-cache\/.*\.json$/i,
@@ -139,7 +143,9 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
+          // Keep Workbox dev SW disabled so Vite dev middleware & /offline-data-sw.js never conflict on port 3000
           enabled: false,
+          type: 'module',
         },
       }),
     ],
@@ -149,6 +155,9 @@ export default defineConfig(() => {
       },
     },
     server: {
+      port: Number(process.env.VITE_PORT) || 3000,
+      host: '0.0.0.0',
+      strictPort: false,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
@@ -156,8 +165,21 @@ export default defineConfig(() => {
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
       sourcemapIgnoreList: () => true,
     },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'lucide-react',
+        'recharts',
+        'jspdf',
+        'jspdf-autotable',
+        'motion/react',
+      ],
+    },
     build: {
       sourcemap: false,
+      target: 'es2022',
+      cssMinify: true,
       chunkSizeWarningLimit: 5000,
       rollupOptions: {
         output: {
@@ -168,7 +190,16 @@ export default defineConfig(() => {
               if (id.includes('xlsx')) return 'vendor-xlsx';
               if (id.includes('jspdf')) return 'vendor-jspdf';
               if (id.includes('lucide-react')) return 'vendor-icons';
+              if (id.includes('motion')) return 'vendor-motion';
             }
+            if (id.includes('/src/utils/exporters')) return 'app-exporters';
+            if (id.includes('/src/components/EnterpriseRealtimeProductivitySuite'))
+              return 'app-productivity-suite';
+            if (id.includes('/src/components/ProfitabilityAndTrialSuite'))
+              return 'app-profitability-suite';
+            if (id.includes('/src/components/AdGenSysAndMoasGovernanceSuite'))
+              return 'app-governance-suite';
+            if (id.includes('/src/components/ErpModules')) return 'app-erp-modules';
             return undefined;
           },
         },

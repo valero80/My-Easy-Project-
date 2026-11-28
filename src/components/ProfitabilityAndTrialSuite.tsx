@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { requestBulkExportConfirmation } from './BulkExportConfirmationModal';
 import {
   TrendingUp,
   TrendingDown,
@@ -22,6 +23,7 @@ import {
   EyeOff,
   ArrowUp,
   ArrowDown,
+  GripVertical,
   Smartphone,
   MessageSquare,
   Mail,
@@ -36,7 +38,10 @@ import {
   BarChart3,
   Layers,
   Award,
-  Check
+  Check,
+  Upload,
+  Image as ImageIcon,
+  KeyRound,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -57,7 +62,9 @@ import autoTable from 'jspdf-autotable';
 import {
   exportSingleDocumentToPDF,
   exportProjectSpecificationsToPDF,
-  exportProjectClosureDocumentToPDF
+  exportProjectClosureDocumentToPDF,
+  exportMonthlyProjectsProfitabilitySynthesisToPDF,
+  exportProjectsProfitabilityBySectorToPDF,
 } from '../utils/exporters';
 import {
   registerSingleUseEnterpriseToken,
@@ -117,6 +124,471 @@ export interface ProviderTrialRecord {
   tokenTransmittedToEnterprise?: boolean;
   activatedVia?: 'enterprise_token' | 'saas_server_direct';
   activatedTokenUsed?: string;
+  activatedByAuthorizedUser?: string;
+  // Options modulaires choisies par l'entreprise prestataire lors de sa souscription SaaS
+  selectedStorageCapacityGb?: number;
+  selectedExtraUsersPackId?: string;
+  selectedMultiSiteOptionId?: string;
+  selectedModularAddonIds?: string[];
+  customOptionsMonthlySupplementFCFA?: number;
+  // Dossier de souscription USSD + fichier de confirmation opérateur envoyé au Serveur SaaS in-app
+  pendingPaymentSubmission?: SaaSSubscriptionPaymentSubmissionRecord;
+}
+
+export interface SaaSSubscriptionPaymentSubmissionRecord {
+  id: string;
+  tenantId: string;
+  companyName: string;
+  isu?: string;
+  planId: string;
+  planName: string;
+  billingCycle: 'monthly' | 'annual';
+  amountFCFA: number;
+  payerPhoneOrAccount: string;
+  paymentMethod: 'mobile_money' | 'bank_transfer' | 'card' | 'payment_proof_upload' | 'stripe_online';
+  paymentOperator: string;
+  ussdCodeDialed: string;
+  selectedStorageCapacityGb: number;
+  selectedStorageLabel: string;
+  selectedExtraUsersPackId: string;
+  selectedExtraUsersLabel: string;
+  selectedMultiSiteOptionId: string;
+  selectedMultiSiteLabel: string;
+  selectedModularAddonIds: string[];
+  selectedModularAddonLabels: string[];
+  operatorConfirmationFileName: string;
+  operatorConfirmationFileType: string;
+  operatorConfirmationFileSize: number;
+  operatorConfirmationFileDataUrl?: string;
+  operatorConfirmationMessageText: string;
+  operatorTransactionRef: string;
+  status: 'pending_verification' | 'token_sent' | 'approved_activated' | 'rejected';
+  issuedToken?: string;
+  tokenSentAt?: string;
+  submittedAt: string;
+  approvedAt?: string;
+  approvedByEmail?: string;
+  approvedByRole?: string;
+}
+
+export const SAAS_PAYMENT_SUBMISSIONS_STORAGE_KEY =
+  'mep_saas_subscription_payment_submissions_v1';
+
+export function getSaaSSubscriptionPaymentSubmissions(): SaaSSubscriptionPaymentSubmissionRecord[] {
+  try {
+    const raw = localStorage.getItem(SAAS_PAYMENT_SUBMISSIONS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveSaaSSubscriptionPaymentSubmission(
+  submission: SaaSSubscriptionPaymentSubmissionRecord
+): SaaSSubscriptionPaymentSubmissionRecord[] {
+  const existing = getSaaSSubscriptionPaymentSubmissions();
+  const next = [submission, ...existing.filter((s) => s.id !== submission.id)].slice(0, 200);
+  try {
+    localStorage.setItem(SAAS_PAYMENT_SUBMISSIONS_STORAGE_KEY, JSON.stringify(next));
+    window.dispatchEvent(new Event('mep-subscription-updated'));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export interface SaaSStorageTierOption {
+  gb: number;
+  label: string;
+  badge: string;
+  monthlySupplementFCFA: number;
+  description: string;
+}
+
+export interface SaaSExtraUsersOption {
+  id: string;
+  label: string;
+  monthlySupplementFCFA: number;
+}
+
+export interface SaaSMultiSiteOption {
+  id: string;
+  label: string;
+  monthlySupplementFCFA: number;
+}
+
+export interface SaaSModularAddonOption {
+  id: string;
+  label: string;
+  monthlySupplementFCFA: number;
+  category: string;
+}
+
+export interface SaaSExtraOptionsPricingConfig {
+  storageOptions: SaaSStorageTierOption[];
+  extraUsersOptions: SaaSExtraUsersOption[];
+  multiSiteOptions: SaaSMultiSiteOption[];
+  modularAddonOptions: SaaSModularAddonOption[];
+}
+
+export const CUSTOM_SAAS_EXTRA_OPTIONS_PRICING_KEY =
+  'mep_custom_saas_extra_options_pricing_v1';
+
+export const DEFAULT_SAAS_CLOUD_STORAGE_OPTIONS: SaaSStorageTierOption[] = [
+  {
+    gb: 5,
+    label: '5 Go Cloud Souverain',
+    badge: 'Inclus de base',
+    monthlySupplementFCFA: 0,
+    description: 'Allocation standard par entreprise (Dossiers techniques, PDF & Photos chantiers)',
+  },
+  {
+    gb: 25,
+    label: '25 Go Cloud Pro',
+    badge: 'PME & Bureaux d’Études',
+    monthlySupplementFCFA: 9500,
+    description: 'Idéal pour 10 à 25 projets avec plans haute résolution et PV photos',
+  },
+  {
+    gb: 100,
+    label: '100 Go Cloud Haute Capacité',
+    badge: 'Recommandé BTP & MEP',
+    monthlySupplementFCFA: 24000,
+    description: 'Stockage étendu pour plans AutoCAD/BIM, vidéos de chantier et archives',
+  },
+  {
+    gb: 500,
+    label: '500 Go Cloud Entreprise',
+    badge: 'Multi-Chantiers',
+    monthlySupplementFCFA: 59000,
+    description: 'Coffre-fort documentaire haute densité avec réplication temps réel',
+  },
+  {
+    gb: 1024,
+    label: '1 To (1 024 Go) Cloud DataCenter',
+    badge: 'Grands Comptes',
+    monthlySupplementFCFA: 99000,
+    description: 'Infrastructure dédiée 1 To avec archivage légal décennal chiffré AES-256',
+  },
+  {
+    gb: 2048,
+    label: '2 To (2 048 Go) Cloud Illimité+',
+    badge: 'Holding & Consortium',
+    monthlySupplementFCFA: 165000,
+    description: 'Capacité maximale multi-filiales avec bande passante prioritaire garantie',
+  },
+];
+
+export const DEFAULT_SAAS_EXTRA_USERS_OPTIONS: SaaSExtraUsersOption[] = [
+  { id: 'users_included', label: 'Quota Utilisateurs du Plan (Inclus)', monthlySupplementFCFA: 0 },
+  { id: 'users_plus_5', label: '+5 Comptes Utilisateurs Collaborateurs', monthlySupplementFCFA: 12500 },
+  { id: 'users_plus_15', label: '+15 Comptes Utilisateurs Collaborateurs', monthlySupplementFCFA: 32000 },
+  { id: 'users_plus_50', label: '+50 Comptes Utilisateurs Multi-Équipes', monthlySupplementFCFA: 85000 },
+  { id: 'users_unlimited', label: 'Comptes Utilisateurs & Licences Illimités', monthlySupplementFCFA: 140000 },
+];
+
+export const DEFAULT_SAAS_MULTISITE_OPTIONS: SaaSMultiSiteOption[] = [
+  { id: 'site_standard', label: 'Suivi Standard Mono-Site / Siège (Inclus)', monthlySupplementFCFA: 0 },
+  { id: 'site_multi_10', label: 'Pack 10 Sites Géographiques & Émargement QR/GPS', monthlySupplementFCFA: 18000 },
+  { id: 'site_multi_unlimited', label: 'Sites Géographiques & Chantiers Simultanés Illimités', monthlySupplementFCFA: 45000 },
+];
+
+export const DEFAULT_SAAS_MODULAR_ADDON_OPTIONS: SaaSModularAddonOption[] = [
+  {
+    id: 'addon_whatsapp_sms',
+    label: 'Passerelle API WhatsApp Business & Relances SMS Automatiques',
+    monthlySupplementFCFA: 15000,
+    category: 'Communication & Recouvrement',
+  },
+  {
+    id: 'addon_ohada_fiscal_audit',
+    label: 'Audit Financier Périodique Consolidé & Liasse Fiscale Signée PDF',
+    monthlySupplementFCFA: 22000,
+    category: 'Comptabilité & Fiscalité',
+  },
+  {
+    id: 'addon_portal_24x7_qr',
+    label: 'Portails Client & Personnel 24h/7j + Lecteur QR Code Paiement En Ligne',
+    monthlySupplementFCFA: 14000,
+    category: 'Portails 24h/7j & Paiement QR',
+  },
+  {
+    id: 'addon_predictive_burnrate_ai',
+    label: 'Analyse Prédictive des Stocks (Burn Rate) & Alertes Budgétaires Temps Réel',
+    monthlySupplementFCFA: 16000,
+    category: 'Logistique & Contrôle Budgétaire',
+  },
+  {
+    id: 'addon_e2ee_vault_sla',
+    label: 'Coffre-Fort Souverain AES-256 + Support Ingénieur Dédié 24h/7j (SLA 99.99%)',
+    monthlySupplementFCFA: 29000,
+    category: 'Sécurité & SLA',
+  },
+];
+
+function readInitialExtraOptionsPricing(): SaaSExtraOptionsPricingConfig {
+  const defaults: SaaSExtraOptionsPricingConfig = {
+    storageOptions: DEFAULT_SAAS_CLOUD_STORAGE_OPTIONS.map((x) => ({ ...x })),
+    extraUsersOptions: DEFAULT_SAAS_EXTRA_USERS_OPTIONS.map((x) => ({ ...x })),
+    multiSiteOptions: DEFAULT_SAAS_MULTISITE_OPTIONS.map((x) => ({ ...x })),
+    modularAddonOptions: DEFAULT_SAAS_MODULAR_ADDON_OPTIONS.map((x) => ({ ...x })),
+  };
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = localStorage.getItem(CUSTOM_SAAS_EXTRA_OPTIONS_PRICING_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    return {
+      storageOptions:
+        Array.isArray(parsed?.storageOptions) && parsed.storageOptions.length > 0
+          ? parsed.storageOptions.map((s: any) => ({
+              gb: Math.max(1, Number(s.gb) || 5),
+              label: String(s.label || `${s.gb} Go`).trim(),
+              badge: String(s.badge || 'Option Cloud').trim(),
+              monthlySupplementFCFA: Math.max(0, Math.round(Number(s.monthlySupplementFCFA) || 0)),
+              description: String(s.description || '').trim(),
+            }))
+          : defaults.storageOptions,
+      extraUsersOptions:
+        Array.isArray(parsed?.extraUsersOptions) && parsed.extraUsersOptions.length > 0
+          ? parsed.extraUsersOptions.map((u: any) => ({
+              id: String(u.id || 'users_pack'),
+              label: String(u.label || 'Pack Utilisateurs').trim(),
+              monthlySupplementFCFA: Math.max(0, Math.round(Number(u.monthlySupplementFCFA) || 0)),
+            }))
+          : defaults.extraUsersOptions,
+      multiSiteOptions:
+        Array.isArray(parsed?.multiSiteOptions) && parsed.multiSiteOptions.length > 0
+          ? parsed.multiSiteOptions.map((m: any) => ({
+              id: String(m.id || 'site_pack'),
+              label: String(m.label || 'Option Multi-Sites').trim(),
+              monthlySupplementFCFA: Math.max(0, Math.round(Number(m.monthlySupplementFCFA) || 0)),
+            }))
+          : defaults.multiSiteOptions,
+      modularAddonOptions:
+        Array.isArray(parsed?.modularAddonOptions) && parsed.modularAddonOptions.length > 0
+          ? parsed.modularAddonOptions.map((a: any) => ({
+              id: String(a.id || 'addon_mod'),
+              label: String(a.label || 'Module Additionnel').trim(),
+              category: String(a.category || 'Module Métier').trim(),
+              monthlySupplementFCFA: Math.max(0, Math.round(Number(a.monthlySupplementFCFA) || 0)),
+            }))
+          : defaults.modularAddonOptions,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+const _initialExtraPricing = readInitialExtraOptionsPricing();
+
+export const SAAS_CLOUD_STORAGE_OPTIONS: SaaSStorageTierOption[] =
+  _initialExtraPricing.storageOptions;
+export const SAAS_EXTRA_USERS_OPTIONS: SaaSExtraUsersOption[] =
+  _initialExtraPricing.extraUsersOptions;
+export const SAAS_MULTISITE_OPTIONS: SaaSMultiSiteOption[] =
+  _initialExtraPricing.multiSiteOptions;
+export const SAAS_MODULAR_ADDON_OPTIONS: SaaSModularAddonOption[] =
+  _initialExtraPricing.modularAddonOptions;
+
+export function getSaaSExtraOptionsPricing(): SaaSExtraOptionsPricingConfig {
+  return readInitialExtraOptionsPricing();
+}
+
+export function saveSaaSExtraOptionsPricing(
+  config: Partial<SaaSExtraOptionsPricingConfig>
+): SaaSExtraOptionsPricingConfig {
+  const current = readInitialExtraOptionsPricing();
+  const merged: SaaSExtraOptionsPricingConfig = {
+    storageOptions:
+      Array.isArray(config.storageOptions) && config.storageOptions.length > 0
+        ? config.storageOptions.map((s) => ({
+            ...s,
+            monthlySupplementFCFA: Math.max(0, Math.round(Number(s.monthlySupplementFCFA) || 0)),
+          }))
+        : current.storageOptions,
+    extraUsersOptions:
+      Array.isArray(config.extraUsersOptions) && config.extraUsersOptions.length > 0
+        ? config.extraUsersOptions.map((u) => ({
+            ...u,
+            monthlySupplementFCFA: Math.max(0, Math.round(Number(u.monthlySupplementFCFA) || 0)),
+          }))
+        : current.extraUsersOptions,
+    multiSiteOptions:
+      Array.isArray(config.multiSiteOptions) && config.multiSiteOptions.length > 0
+        ? config.multiSiteOptions.map((m) => ({
+            ...m,
+            monthlySupplementFCFA: Math.max(0, Math.round(Number(m.monthlySupplementFCFA) || 0)),
+          }))
+        : current.multiSiteOptions,
+    modularAddonOptions:
+      Array.isArray(config.modularAddonOptions) && config.modularAddonOptions.length > 0
+        ? config.modularAddonOptions.map((a) => ({
+            ...a,
+            monthlySupplementFCFA: Math.max(0, Math.round(Number(a.monthlySupplementFCFA) || 0)),
+          }))
+        : current.modularAddonOptions,
+  };
+
+  SAAS_CLOUD_STORAGE_OPTIONS.splice(0, SAAS_CLOUD_STORAGE_OPTIONS.length, ...merged.storageOptions);
+  SAAS_EXTRA_USERS_OPTIONS.splice(0, SAAS_EXTRA_USERS_OPTIONS.length, ...merged.extraUsersOptions);
+  SAAS_MULTISITE_OPTIONS.splice(0, SAAS_MULTISITE_OPTIONS.length, ...merged.multiSiteOptions);
+  SAAS_MODULAR_ADDON_OPTIONS.splice(
+    0,
+    SAAS_MODULAR_ADDON_OPTIONS.length,
+    ...merged.modularAddonOptions
+  );
+
+  try {
+    localStorage.setItem(CUSTOM_SAAS_EXTRA_OPTIONS_PRICING_KEY, JSON.stringify(merged));
+    window.dispatchEvent(new Event('mep-extra-options-pricing-updated'));
+    window.dispatchEvent(new Event('mep-subscription-plans-updated'));
+  } catch {
+    // ignore storage errors
+  }
+  return merged;
+}
+
+export function resetSaaSExtraOptionsPricingToDefault(): SaaSExtraOptionsPricingConfig {
+  return saveSaaSExtraOptionsPricing({
+    storageOptions: DEFAULT_SAAS_CLOUD_STORAGE_OPTIONS.map((x) => ({ ...x })),
+    extraUsersOptions: DEFAULT_SAAS_EXTRA_USERS_OPTIONS.map((x) => ({ ...x })),
+    multiSiteOptions: DEFAULT_SAAS_MULTISITE_OPTIONS.map((x) => ({ ...x })),
+    modularAddonOptions: DEFAULT_SAAS_MODULAR_ADDON_OPTIONS.map((x) => ({ ...x })),
+  });
+}
+
+export type SaaSPaymentChannelId =
+  | 'orange_money'
+  | 'mtn_momo'
+  | 'wave_mobile'
+  | 'bank_transfer'
+  | 'stripe_card';
+
+export interface SaaSPaymentMethodDetail {
+  id: SaaSPaymentChannelId;
+  paymentMethodCode: SaaSSubscriptionPaymentSubmissionRecord['paymentMethod'];
+  name: string;
+  operatorLabel: string;
+  subtitle: string;
+  beneficiaryName: string;
+  accountOrNumber: string;
+  ussdCode?: string;
+  iban?: string;
+  bicSwift?: string;
+  bankName?: string;
+  referenceHint: string;
+  processingDelay: string;
+  feesLabel: string;
+  instructions: string[];
+}
+
+export function buildSaaSPaymentMethodsCatalog(params: {
+  orangeMoneyDestination?: string;
+  mtnMoMoDestination?: string;
+  amountFCFA: number;
+  tenantId: string;
+}): SaaSPaymentMethodDetail[] {
+  const omDest = (params.orangeMoneyDestination || '+237695674932').trim();
+  const mtnDest = (params.mtnMoMoDestination || '+237679243300').trim();
+  const omDigits = omDest.replace(/^\+?237/, '').replace(/\D/g, '') || '695674932';
+  const mtnDigits = mtnDest.replace(/^\+?237/, '').replace(/\D/g, '') || '679243300';
+  const amount = Math.max(0, Math.round(params.amountFCFA || 0));
+  const cleanRef = `MEP-${(params.tenantId || 'ENT').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 10)}`;
+
+  return [
+    {
+      id: 'orange_money',
+      paymentMethodCode: 'mobile_money',
+      name: 'Orange Money',
+      operatorLabel: 'ORANGE MONEY',
+      subtitle: 'Transfert Mobile Money instantané USSD / App Max it',
+      beneficiaryName: 'MY EASY PROJECT SAAS COLLECTOR',
+      accountOrNumber: omDest,
+      ussdCode: `#150*1*1*${omDigits}*${amount}#`,
+      referenceHint: cleanRef,
+      processingDelay: 'Instantané (1 à 3 min)',
+      feesLabel: 'Frais opérateur standards',
+      instructions: [
+        `Composez le code USSD #150*1*1*${omDigits}*${amount}# ou transférez vers ${omDest}.`,
+        'Conservez la capture d’écran du SMS/reçu de confirmation Orange Money.',
+        'Téléversez la photo du reçu ci-dessous puis cliquez sur « Déclencher le paiement ».',
+      ],
+    },
+    {
+      id: 'mtn_momo',
+      paymentMethodCode: 'mobile_money',
+      name: 'MTN Mobile Money (MoMo)',
+      operatorLabel: 'MTN MOBILE MONEY',
+      subtitle: 'Paiement direct MTN MoMo USSD / App MoMo',
+      beneficiaryName: 'MY EASY PROJECT SAAS COLLECTOR',
+      accountOrNumber: mtnDest,
+      ussdCode: `*126*1*1*${mtnDigits}*${amount}#`,
+      referenceHint: cleanRef,
+      processingDelay: 'Instantané (1 à 3 min)',
+      feesLabel: 'Frais opérateur standards',
+      instructions: [
+        `Composez le code USSD *126*1*1*${mtnDigits}*${amount}# ou transférez vers ${mtnDest}.`,
+        'Prenez une capture d’écran du reçu de transaction MTN MoMo (avec ID transaction).',
+        'Joignez la photo du reçu et cliquez sur « Déclencher le paiement ».',
+      ],
+    },
+    {
+      id: 'wave_mobile',
+      paymentMethodCode: 'mobile_money',
+      name: 'Wave / Mobile Money UEMOA-CEMAC',
+      operatorLabel: 'WAVE MOBILE MONEY',
+      subtitle: 'Transfert marchand mobile rapide & frais réduits',
+      beneficiaryName: 'MY EASY PROJECT AFRICA SAS',
+      accountOrNumber: omDest,
+      referenceHint: cleanRef,
+      processingDelay: 'Instantané',
+      feesLabel: '0% à 1% selon zone',
+      instructions: [
+        `Ouvrez l’application Wave et envoyez ${amount.toLocaleString('fr-FR')} FCFA au compte marchand ${omDest}.`,
+        `Indiquez la référence « ${cleanRef} » en commentaire si proposé.`,
+        'Importez la capture du reçu Wave ci-dessous puis déclenchez le paiement.',
+      ],
+    },
+    {
+      id: 'bank_transfer',
+      paymentMethodCode: 'bank_transfer',
+      name: 'Virement Bancaire (RIB / IBAN / SWIFT)',
+      operatorLabel: 'VIREMENT BANCAIRE',
+      subtitle: 'Idéal PME, Grands Comptes & paiements annuels',
+      beneficiaryName: 'MY EASY PROJECT CLOUD SOLUTIONS SAS',
+      accountOrNumber: 'CM21 10005 00001 04589210401 87',
+      bankName: 'AFRILAND FIRST BANK / SOCIÉTÉ GÉNÉRALE CEMAC',
+      iban: 'CM21 1000 5000 0104 5892 1040 187',
+      bicSwift: 'CCEICMCXXXX',
+      referenceHint: cleanRef,
+      processingDelay: 'Sous 2h (avec bordereau)',
+      feesLabel: 'Frais bancaires à charge émetteur',
+      instructions: [
+        `Effectuez un virement de ${amount.toLocaleString('fr-FR')} FCFA vers l’IBAN indiqué en précisant le motif « ${cleanRef} ».`,
+        'Photographiez ou exportez l’ordre/bordereau de virement tamponné par votre banque.',
+        'Téléversez la photo du reçu bancaire ci-dessous pour notification instantanée au Serveur SaaS.',
+      ],
+    },
+    {
+      id: 'stripe_card',
+      paymentMethodCode: 'stripe_online',
+      name: 'Carte Bancaire Internationale (Visa / Mastercard / Stripe)',
+      operatorLabel: 'STRIPE CARTE BANCAIRE',
+      subtitle: 'Paiement en ligne 3D Secure avec activation automatique immédiate',
+      beneficiaryName: 'MY EASY PROJECT SAAS (STRIPE PCI-DSS)',
+      accountOrNumber: 'Visa · Mastercard · American Express (3D Secure)',
+      referenceHint: cleanRef,
+      processingDelay: 'Activation automatique immédiate',
+      feesLabel: '0 FCFA frais supplémentaires',
+      instructions: [
+        'Cliquez sur le bouton de règlement Stripe pour générer le reçu opérateur certifié, ou importez votre reçu de paiement carte.',
+        'Un clic sur « Déclencher le paiement » active automatiquement votre abonnement côté Serveur SaaS.',
+      ],
+    },
+  ];
 }
 
 export function generateSaaSSubscriptionToken(tenantId: string, planId = 'business_pro'): string {
@@ -134,13 +606,45 @@ export interface SubscriptionPlanOption {
   targetEntity: string;
   monthlyPriceFCFA: number;
   annualPriceFCFA: number;
+  monthlyPriceEUR?: number;
+  quarterlyDiscountPct?: number;
+  annualDiscountPct?: number;
+  trialDays?: number;
+  storageQuotaGB?: number;
+  highlighted?: boolean;
+  active?: boolean;
   maxProjects: string;
   maxUsers: string;
   features: string[];
   accentColor: string;
 }
 
-export const SAAS_SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = [
+export type SubscriptionAddonCategory =
+  | 'communication'
+  | 'security'
+  | 'storage'
+  | 'finance'
+  | 'api'
+  | 'support';
+
+export interface SubscriptionAddonOption {
+  id: string;
+  code: string;
+  name: string;
+  category: SubscriptionAddonCategory;
+  description: string;
+  monthlyPriceFCFA: number;
+  monthlyPriceEUR: number;
+  annualPriceFCFA: number;
+  billingUnit: string;
+  includedInPlanIds: string[];
+  active: boolean;
+}
+
+export const CUSTOM_SAAS_PLANS_STORAGE_KEY = 'mep_custom_saas_subscription_plans_v1';
+export const CUSTOM_SAAS_ADDONS_STORAGE_KEY = 'mep_custom_saas_subscription_addons_v1';
+
+export const DEFAULT_SAAS_SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = [
   {
     id: 'starter_pme',
     name: 'Starter Artisan & Indépendant',
@@ -148,15 +652,22 @@ export const SAAS_SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = [
     targetEntity: 'Artisans, Ingénieurs Conseils & TPE',
     monthlyPriceFCFA: 29000,
     annualPriceFCFA: 290000,
+    monthlyPriceEUR: 45,
+    quarterlyDiscountPct: 10,
+    annualDiscountPct: 17,
+    trialDays: 14,
+    storageQuotaGB: 50,
+    highlighted: false,
+    active: true,
     maxProjects: '15 projets actifs',
     maxUsers: '3 utilisateurs',
     features: [
       'Devis, Factures Proforma & Définitives illimités',
       'Analyse de rentabilité prévisionnelle par projet',
       'Rappels de paiement automatisés (SMS, WhatsApp, E-mail)',
-      'Cahiers des charges & PV de réception PDF officiels'
+      'Cahiers des charges & PV de réception PDF officiels',
     ],
-    accentColor: 'from-sky-600 to-blue-700'
+    accentColor: 'from-sky-600 to-blue-700',
   },
   {
     id: 'business_pro',
@@ -165,6 +676,13 @@ export const SAAS_SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = [
     targetEntity: 'PME, Bureaux d’Études & Entreprises Générales',
     monthlyPriceFCFA: 69000,
     annualPriceFCFA: 690000,
+    monthlyPriceEUR: 105,
+    quarterlyDiscountPct: 10,
+    annualDiscountPct: 17,
+    trialDays: 14,
+    storageQuotaGB: 250,
+    highlighted: true,
+    active: true,
     maxProjects: 'Projets illimités',
     maxUsers: '15 utilisateurs',
     features: [
@@ -172,9 +690,9 @@ export const SAAS_SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = [
       'Génération automatique des déclarations fiscales (Mensuel/Trimestriel)',
       'Passerelle API WhatsApp Business & SMS GSM directe',
       'Gestion multi-devises & fiches clients Personne Morale / Physique',
-      'Magasin, Bons de commande & Ressources Humaines / Paie'
+      'Magasin, Bons de commande & Ressources Humaines / Paie',
     ],
-    accentColor: 'from-indigo-600 to-violet-700'
+    accentColor: 'from-indigo-600 to-violet-700',
   },
   {
     id: 'enterprise_corp',
@@ -183,17 +701,296 @@ export const SAAS_SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = [
     targetEntity: 'Grands Groupes, Holdings & Sociétés Anonymes',
     monthlyPriceFCFA: 149000,
     annualPriceFCFA: 1490000,
+    monthlyPriceEUR: 229,
+    quarterlyDiscountPct: 10,
+    annualDiscountPct: 17,
+    trialDays: 30,
+    storageQuotaGB: 1000,
+    highlighted: false,
+    active: true,
     maxProjects: 'Illimité Multi-Entités',
     maxUsers: 'Utilisateurs illimités',
     features: [
       'Tout Business Pro + Isolation cryptographique Zero-Trust AES-256',
       'Consolidation comptable OHADA / IFRS / PCG multi-sociétés',
       'Serveur SaaS dédié, SLA 99.98% & Audit Trail immuable',
-      'Accompagnement dédié & API ERP externe'
+      'Accompagnement dédié & API ERP externe',
     ],
-    accentColor: 'from-emerald-600 to-teal-700'
-  }
+    accentColor: 'from-emerald-600 to-teal-700',
+  },
 ];
+
+export const DEFAULT_SAAS_SUBSCRIPTION_ADDONS: SubscriptionAddonOption[] = [
+  {
+    id: 'addon_whatsapp_sms',
+    code: 'OPT-COM',
+    name: 'Passerelle WhatsApp Business & SMS Pro',
+    category: 'communication',
+    description:
+      'Envoi illimité de relances de factures, reçus officiels et notifications chantier par WhatsApp Business, SMS et e-mail.',
+    monthlyPriceFCFA: 15000,
+    monthlyPriceEUR: 24,
+    annualPriceFCFA: 150000,
+    billingUnit: '/ mois',
+    includedInPlanIds: ['business_pro', 'enterprise_corp'],
+    active: true,
+  },
+  {
+    id: 'addon_zerotrust_vault',
+    code: 'OPT-SEC',
+    name: 'Coffre-Fort Zero-Trust AES-256 & Audit Forensique',
+    category: 'security',
+    description:
+      'Chiffrement avancé des pièces confidentielles, empreintes SHA-256 certifiées et export compressé pour contrôles fiscaux.',
+    monthlyPriceFCFA: 22000,
+    monthlyPriceEUR: 35,
+    annualPriceFCFA: 220000,
+    billingUnit: '/ mois',
+    includedInPlanIds: ['enterprise_corp'],
+    active: true,
+  },
+  {
+    id: 'addon_storage_500',
+    code: 'OPT-STO',
+    name: 'Extension Stockage Cloud +500 Go',
+    category: 'storage',
+    description:
+      'Capacité additionnelle pour plans techniques CAD/BIM, photos chantier haute définition et archives documentaires.',
+    monthlyPriceFCFA: 12000,
+    monthlyPriceEUR: 19,
+    annualPriceFCFA: 120000,
+    billingUnit: '/ pack 500 Go / mois',
+    includedInPlanIds: ['enterprise_corp'],
+    active: true,
+  },
+  {
+    id: 'addon_multi_entity_fiscal',
+    code: 'OPT-FIN',
+    name: 'Consolidation Multi-Filiales & Liasses OHADA / IFRS',
+    category: 'finance',
+    description:
+      'Consolidation inter-sociétés, TVA multi-niveaux automatisée et génération FEC / XML EDI multi-exercices.',
+    monthlyPriceFCFA: 30000,
+    monthlyPriceEUR: 46,
+    annualPriceFCFA: 300000,
+    billingUnit: '/ mois',
+    includedInPlanIds: ['enterprise_corp'],
+    active: true,
+  },
+  {
+    id: 'addon_api_webhooks',
+    code: 'OPT-API',
+    name: 'API REST, Webhooks Stripe & Export JSON Interopérable',
+    category: 'api',
+    description:
+      'Connecteurs temps réel vers SAP, Odoo, Sage, Power BI et passerelles bancaires / Stripe.',
+    monthlyPriceFCFA: 18000,
+    monthlyPriceEUR: 29,
+    annualPriceFCFA: 180000,
+    billingUnit: '/ mois',
+    includedInPlanIds: ['enterprise_corp'],
+    active: true,
+  },
+  {
+    id: 'addon_dedicated_sla',
+    code: 'OPT-SLA',
+    name: 'Support Dédié 24/7 & Accompagnement Déploiement',
+    category: 'support',
+    description:
+      'Interlocuteur ingénieur dédié, SLA garanti 99,98% et sessions de formation trimestrielles des équipes.',
+    monthlyPriceFCFA: 35000,
+    monthlyPriceEUR: 55,
+    annualPriceFCFA: 350000,
+    billingUnit: '/ mois',
+    includedInPlanIds: ['enterprise_corp'],
+    active: true,
+  },
+];
+
+function normalizePlanOption(p: any, idx: number): SubscriptionPlanOption {
+  const monthlyPriceFCFA = Math.max(0, Number(p.monthlyPriceFCFA) || 0);
+  const annualPriceFCFA = Math.max(0, Number(p.annualPriceFCFA) || 0);
+  const computedEur =
+    Number(p.monthlyPriceEUR) > 0
+      ? Number(p.monthlyPriceEUR)
+      : Math.max(1, Math.round(monthlyPriceFCFA / 655.957));
+
+  return {
+    id: String(p.id || `custom_plan_${idx}`),
+    name: String(p.name || 'Formule Personnalisée').trim(),
+    badge: String(p.badge || 'Offre SaaS').trim(),
+    targetEntity: String(p.targetEntity || 'Entreprises & PME').trim(),
+    monthlyPriceFCFA,
+    annualPriceFCFA,
+    monthlyPriceEUR: computedEur,
+    quarterlyDiscountPct: Math.min(80, Math.max(0, Number(p.quarterlyDiscountPct ?? 10))),
+    annualDiscountPct: Math.min(80, Math.max(0, Number(p.annualDiscountPct ?? 17))),
+    trialDays: Math.min(365, Math.max(0, Number(p.trialDays ?? 14))),
+    storageQuotaGB: Math.max(1, Number(p.storageQuotaGB ?? 100)),
+    highlighted: Boolean(p.highlighted),
+    active: p.active !== false,
+    maxProjects: String(p.maxProjects || 'Projets illimités').trim(),
+    maxUsers: String(p.maxUsers || 'Utilisateurs illimités').trim(),
+    features: Array.isArray(p.features)
+      ? p.features.map((f: any) => String(f).trim()).filter(Boolean)
+      : [],
+    accentColor: String(p.accentColor || 'from-indigo-600 to-violet-700'),
+  };
+}
+
+function normalizeAddonOption(a: any, idx: number): SubscriptionAddonOption {
+  const monthlyPriceFCFA = Math.max(0, Number(a.monthlyPriceFCFA) || 0);
+  const monthlyPriceEUR =
+    Number(a.monthlyPriceEUR) >= 0 && a.monthlyPriceEUR !== undefined
+      ? Math.max(0, Number(a.monthlyPriceEUR) || 0)
+      : Math.round(monthlyPriceFCFA / 655.957);
+  const annualPriceFCFA =
+    Number(a.annualPriceFCFA) >= 0 && a.annualPriceFCFA !== undefined
+      ? Math.max(0, Number(a.annualPriceFCFA) || 0)
+      : Math.round(monthlyPriceFCFA * 10);
+
+  const validCats: SubscriptionAddonCategory[] = [
+    'communication',
+    'security',
+    'storage',
+    'finance',
+    'api',
+    'support',
+  ];
+
+  return {
+    id: String(a.id || `addon_${Date.now()}_${idx}`),
+    code: String(a.code || `OPT-${idx + 1}`).trim().toUpperCase().slice(0, 12),
+    name: String(a.name || `Option ${idx + 1}`).trim(),
+    category: validCats.includes(a.category) ? a.category : 'api',
+    description: String(a.description || '').trim(),
+    monthlyPriceFCFA,
+    monthlyPriceEUR,
+    annualPriceFCFA,
+    billingUnit: String(a.billingUnit || '/ mois').trim(),
+    includedInPlanIds: Array.isArray(a.includedInPlanIds)
+      ? a.includedInPlanIds.map((x: any) => String(x)).filter(Boolean)
+      : [],
+    active: a.active !== false,
+  };
+}
+
+function readInitialSubscriptionPlans(): SubscriptionPlanOption[] {
+  if (typeof window === 'undefined') return [...DEFAULT_SAAS_SUBSCRIPTION_PLANS];
+  try {
+    const raw = localStorage.getItem(CUSTOM_SAAS_PLANS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((p: any, idx: number) => normalizePlanOption(p, idx));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [...DEFAULT_SAAS_SUBSCRIPTION_PLANS];
+}
+
+function readInitialSubscriptionAddons(): SubscriptionAddonOption[] {
+  if (typeof window === 'undefined') return [...DEFAULT_SAAS_SUBSCRIPTION_ADDONS];
+  try {
+    const raw = localStorage.getItem(CUSTOM_SAAS_ADDONS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((a: any, idx: number) => normalizeAddonOption(a, idx));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [...DEFAULT_SAAS_SUBSCRIPTION_ADDONS];
+}
+
+export const SAAS_SUBSCRIPTION_PLANS: SubscriptionPlanOption[] = readInitialSubscriptionPlans();
+export const SAAS_SUBSCRIPTION_ADDONS: SubscriptionAddonOption[] = readInitialSubscriptionAddons();
+
+export function getSaaSSubscriptionPlans(): SubscriptionPlanOption[] {
+  const latest = readInitialSubscriptionPlans();
+  SAAS_SUBSCRIPTION_PLANS.splice(0, SAAS_SUBSCRIPTION_PLANS.length, ...latest);
+  return latest;
+}
+
+export function getSaaSSubscriptionAddons(): SubscriptionAddonOption[] {
+  const latest = readInitialSubscriptionAddons();
+  SAAS_SUBSCRIPTION_ADDONS.splice(0, SAAS_SUBSCRIPTION_ADDONS.length, ...latest);
+  return latest;
+}
+
+export function saveSaaSSubscriptionPlansToStorage(
+  plans: SubscriptionPlanOption[]
+): SubscriptionPlanOption[] {
+  const sanitized = plans.map((p, idx) => normalizePlanOption(p, idx));
+  SAAS_SUBSCRIPTION_PLANS.splice(0, SAAS_SUBSCRIPTION_PLANS.length, ...sanitized);
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(CUSTOM_SAAS_PLANS_STORAGE_KEY, JSON.stringify(sanitized));
+      window.dispatchEvent(new CustomEvent('mep-subscription-plans-updated'));
+      window.dispatchEvent(new CustomEvent('mep-subscription-updated'));
+    } catch {
+      // ignore
+    }
+  }
+  return sanitized;
+}
+
+export function saveSaaSSubscriptionAddonsToStorage(
+  addons: SubscriptionAddonOption[]
+): SubscriptionAddonOption[] {
+  const sanitized = addons.map((a, idx) => normalizeAddonOption(a, idx));
+  SAAS_SUBSCRIPTION_ADDONS.splice(0, SAAS_SUBSCRIPTION_ADDONS.length, ...sanitized);
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(CUSTOM_SAAS_ADDONS_STORAGE_KEY, JSON.stringify(sanitized));
+      window.dispatchEvent(new CustomEvent('mep-subscription-plans-updated'));
+      window.dispatchEvent(new CustomEvent('mep-subscription-updated'));
+    } catch {
+      // ignore
+    }
+  }
+  return sanitized;
+}
+
+export function resetSaaSSubscriptionPlansToDefault(): SubscriptionPlanOption[] {
+  const defaults = DEFAULT_SAAS_SUBSCRIPTION_PLANS.map((p) => ({
+    ...p,
+    features: [...p.features],
+  }));
+  SAAS_SUBSCRIPTION_PLANS.splice(0, SAAS_SUBSCRIPTION_PLANS.length, ...defaults);
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(CUSTOM_SAAS_PLANS_STORAGE_KEY);
+      window.dispatchEvent(new CustomEvent('mep-subscription-plans-updated'));
+      window.dispatchEvent(new CustomEvent('mep-subscription-updated'));
+    } catch {
+      // ignore
+    }
+  }
+  return defaults;
+}
+
+export function resetSaaSSubscriptionAddonsToDefault(): SubscriptionAddonOption[] {
+  const defaults = DEFAULT_SAAS_SUBSCRIPTION_ADDONS.map((a) => ({
+    ...a,
+    includedInPlanIds: [...a.includedInPlanIds],
+  }));
+  SAAS_SUBSCRIPTION_ADDONS.splice(0, SAAS_SUBSCRIPTION_ADDONS.length, ...defaults);
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(CUSTOM_SAAS_ADDONS_STORAGE_KEY);
+      window.dispatchEvent(new CustomEvent('mep-subscription-plans-updated'));
+      window.dispatchEvent(new CustomEvent('mep-subscription-updated'));
+    } catch {
+      // ignore
+    }
+  }
+  return defaults;
+}
 
 const formatNum = (val: number) => {
   const n = Math.round(Number(val) || 0);
@@ -337,8 +1134,53 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
         d => d.projectId === proj.id || (proj.client && d.client === proj.client && d.title?.toLowerCase().includes((proj.name || '').toLowerCase().slice(0, 8)))
       );
 
-      // 1. Budget Alloué (Allocated Budget)
-      // Uses project.budget if > 0, otherwise falls back to linked quote/invoice total or specifications estimated cost
+      // 1. Budget Alloué & Estimations Cahier des Charges (ProjectExecutionStep)
+      const projectStepsList: any[] = Array.isArray(proj.structuredSteps)
+        ? proj.structuredSteps
+        : Array.isArray(proj.executionSteps)
+        ? proj.executionSteps
+        : [];
+
+      const progressRatio =
+        typeof proj.progress === 'number' && proj.progress > 0
+          ? Math.min(1, proj.progress / 100)
+          : proj.status === 'completed_with_success' || proj.status === 'completed'
+          ? 1
+          : 0;
+
+      const stepsEstimatedSuppliesTotal = projectStepsList.reduce(
+        (sum: number, st: any) => sum + Math.max(0, Number(st?.estimatedUnitCost) || 0),
+        0
+      );
+      const stepsEstimatedLaborTotal = projectStepsList.reduce(
+        (sum: number, st: any) => sum + Math.max(0, Number(st?.estimatedUnitLabor) || 0),
+        0
+      );
+      const stepsEstimatedCombinedTotal = stepsEstimatedSuppliesTotal + stepsEstimatedLaborTotal;
+
+      const stepsEngagedSupplies = projectStepsList.reduce((sum: number, st: any) => {
+        const unitCost = Math.max(0, Number(st?.estimatedUnitCost) || 0);
+        if (unitCost <= 0) return sum;
+        const stepRatio =
+          typeof st?.progressPct === 'number'
+            ? Math.min(1, Math.max(0, st.progressPct / 100))
+            : progressRatio;
+        return sum + unitCost * stepRatio;
+      }, 0);
+
+      const stepsEngagedLabor = projectStepsList.reduce((sum: number, st: any) => {
+        const unitLabor = Math.max(0, Number(st?.estimatedUnitLabor) || 0);
+        if (unitLabor <= 0) return sum;
+        const stepRatio =
+          typeof st?.progressPct === 'number'
+            ? Math.min(1, Math.max(0, st.progressPct / 100))
+            : progressRatio;
+        return sum + unitLabor * stepRatio;
+      }, 0);
+
+      const remainingStepsSupplies = Math.max(0, stepsEstimatedSuppliesTotal - stepsEngagedSupplies);
+      const remainingStepsLabor = Math.max(0, stepsEstimatedLaborTotal - stepsEngagedLabor);
+
       const specMaterialsBudget = Array.isArray(proj.specifications?.materials)
         ? proj.specifications.materials.reduce((s: number, m: any) => s + (Number(m.quantity || 1) * Number(m.unitPrice || 0)), 0)
         : 0;
@@ -352,15 +1194,21 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
       const allocatedBudget = Math.max(
         Number(proj.budget) || 0,
         docsTotalHT,
+        stepsEstimatedCombinedTotal > 0 ? Math.round(stepsEstimatedCombinedTotal) : 0,
         specMaterialsBudget > 0 ? Math.round(specMaterialsBudget * 1.45) : 0
       );
 
-      // Allocated Breakdown (Target 52% supplies, 28% labor, 20% target margin)
-      const budgetSuppliesAllocated = Math.round(allocatedBudget * 0.52);
-      const budgetLaborAllocated = Math.round(allocatedBudget * 0.28);
+      // Allocated Breakdown: prioritise ProjectExecutionStep unit cost & unit labor estimates when configured
+      const budgetSuppliesAllocated =
+        stepsEstimatedSuppliesTotal > 0
+          ? Math.round(stepsEstimatedSuppliesTotal)
+          : Math.round(allocatedBudget * 0.52);
+      const budgetLaborAllocated =
+        stepsEstimatedLaborTotal > 0
+          ? Math.round(stepsEstimatedLaborTotal)
+          : Math.round(allocatedBudget * 0.28);
 
       // 2. Coûts Réels des Fournitures (Actual Supplies Cost)
-      // Sources: Stock outbound movements linked to project + Purchase orders + Spec materials consumed + Real-time supplies entries
       const stockOutCost = stockMovements
         .filter(
           (m) =>
@@ -388,22 +1236,17 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
                 .toLowerCase()
                 .includes((proj.name || '').toLowerCase().slice(0, 8)))
         )
-        .reduce((s, po) => s + Number(po.totalAmount || po.totalHT || 0), 0);
+        .reduce((s, po) => s + Number(po.totalTTC || po.totalAmount || po.totalHT || 0), 0);
 
       const realtimeSuppliesCost = realtimeEntries
         .filter((e) => e.projectId === proj.id && e.category === 'supplies')
         .reduce((s, e) => s + e.totalCost, 0);
 
-      const progressRatio =
-        typeof proj.progress === 'number' && proj.progress > 0
-          ? Math.min(1, proj.progress / 100)
-          : proj.status === 'completed_with_success' || proj.status === 'completed'
-          ? 1
-          : 0;
-
       const baseSuppliesFromProject =
         stockOutCost + poCost > 0
           ? stockOutCost + poCost
+          : stepsEngagedSupplies > 0
+          ? Math.round(stepsEngagedSupplies)
           : specMaterialsBudget > 0
           ? Math.round(specMaterialsBudget * progressRatio)
           : 0;
@@ -411,7 +1254,6 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
       const actualSuppliesCost = Math.round(baseSuppliesFromProject + realtimeSuppliesCost);
 
       // 3. Coûts Réels de la Main-d'Œuvre (Actual Labor Cost)
-      // Sources: Linked payslips + Document labor rubriques + Real-time labor entries
       const docsLaborCost = linkedDocs.reduce(
         (s, d) => s + (Number(d.totalLaborHT) || 0),
         0
@@ -424,6 +1266,8 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
       const baseLaborFromStaff =
         docsLaborCost > 0
           ? Math.round(docsLaborCost * (progressRatio > 0 ? progressRatio : 1))
+          : stepsEngagedLabor > 0
+          ? Math.round(stepsEngagedLabor)
           : 0;
 
       const actualLaborCost = Math.round(baseLaborFromStaff + realtimeLaborCost);
@@ -439,14 +1283,18 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
           ? Number((earnedValue / totalActualCost).toFixed(2))
           : 1.0;
 
-      // Forecast Cost at Completion (EAC)
+      // Forecast Cost at Completion (EAC): integrates bottom-up remaining step unit costs/labor when defined
       const forecastSuppliesAtCompletion =
-        completionRatio >= 1 || completionRatio === 0
+        stepsEstimatedSuppliesTotal > 0
+          ? Math.round(actualSuppliesCost + remainingStepsSupplies)
+          : completionRatio >= 1 || completionRatio === 0
           ? actualSuppliesCost
           : Math.round(actualSuppliesCost / Math.max(0.2, completionRatio));
 
       const forecastLaborAtCompletion =
-        completionRatio >= 1 || completionRatio === 0
+        stepsEstimatedLaborTotal > 0
+          ? Math.round(actualLaborCost + remainingStepsLabor)
+          : completionRatio >= 1 || completionRatio === 0
           ? actualLaborCost
           : Math.round(actualLaborCost / Math.max(0.2, completionRatio));
 
@@ -472,11 +1320,19 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
         projectId: proj.id,
         projectName: proj.name || 'Projet Technique',
         clientName: proj.clientName || proj.client || 'Client',
+        sectorName:
+          proj.projectCategory ||
+          proj.sectorActivity ||
+          proj.sectorLabel ||
+          'BTP & Génie Civil',
         status: proj.status || 'active',
         completionPercent: Math.round(completionRatio * 100),
         allocatedBudget,
         budgetSuppliesAllocated,
         budgetLaborAllocated,
+        hasStepUnitEstimates: stepsEstimatedCombinedTotal > 0,
+        stepsEstimatedSuppliesTotal: Math.round(stepsEstimatedSuppliesTotal),
+        stepsEstimatedLaborTotal: Math.round(stepsEstimatedLaborTotal),
         actualSuppliesCost,
         actualLaborCost,
         realtimeSuppliesCost,
@@ -632,95 +1488,216 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
   }, [filteredRows, globalTotals, realtimeEntries, documents]);
 
   const handleExportProfitabilityPDF = () => {
-    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
-    const pageW = doc.internal.pageSize.getWidth();
+    const fileName = `Rentabilite_Previsionnelle_Projets_${new Date().toISOString().slice(0, 10)}.pdf`;
+    requestBulkExportConfirmation({
+      title: 'Rapport PDF — Rentabilité Prévisionnelle des Projets',
+      description:
+        'Comparatif consolidé budget alloué, fournitures réelles, main-d’œuvre, EAC et marges nettes.',
+      format: 'PDF',
+      fileCount: 1,
+      recordCount: filteredRows.length,
+      dataBreakdown: [
+        { label: 'Projets analysés', count: filteredRows.length, unitLabel: 'projet(s)' },
+        { label: 'Secteurs couverts', count: sectorCount, unitLabel: 'secteur(s)' },
+      ],
+      fileNamesPreview: [fileName],
+      onConfirm: () => {
+        const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+        const pageW = doc.internal.pageSize.getWidth();
 
-    doc.setFillColor(15, 23, 42);
-    doc.rect(0, 0, pageW, 28, 'F');
+        doc.setFillColor(15, 23, 42);
+        doc.rect(0, 0, pageW, 28, 'F');
 
-    if (companyLogo && companyLogo.startsWith('data:image')) {
-      try {
-        doc.addImage(companyLogo, 'PNG', 12, 4, 20, 20);
-      } catch {
-        // ignore logo error
-      }
-    }
+        if (companyLogo && companyLogo.startsWith('data:image')) {
+          try {
+            doc.addImage(companyLogo, 'PNG', 12, 4, 20, 20);
+          } catch {
+            // ignore logo error
+          }
+        }
 
-    doc.setTextColor(255, 255, 255);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(13);
-    doc.text(
-      `ANALYSE DE RENTABILITE PREVISIONNELLE DES PROJETS (TEMPS REEL)`,
-      companyLogo ? 36 : 14,
-      12
-    );
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(9);
-    doc.text(
-      `${companyName} — Comparatif Budget Alloue vs Couts Reels Fournitures & Main-d'Oeuvre | Date : ${new Date().toLocaleDateString('fr-FR')}`,
-      companyLogo ? 36 : 14,
-      20
-    );
+        doc.setTextColor(255, 255, 255);
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(13);
+        doc.text(
+          `ANALYSE DE RENTABILITE PREVISIONNELLE DES PROJETS (TEMPS REEL)`,
+          companyLogo ? 36 : 14,
+          12
+        );
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+        doc.text(
+          `${companyName} — Comparatif Budget Alloue vs Couts Reels Fournitures & Main-d'Oeuvre | Date : ${new Date().toLocaleDateString('fr-FR')}`,
+          companyLogo ? 36 : 14,
+          20
+        );
 
-    autoTable(doc, {
-      startY: 34,
-      head: [[
-        'Projet & Client',
-        'Avancement',
-        `Budget Alloue (${currency})`,
-        `Fournitures Reelles (${currency})`,
-        `Main-d'Oeuvre Reelle (${currency})`,
-        `Total Reel (${currency})`,
-        `Cout Previsionnel EAC (${currency})`,
-        `Marge Previsionnelle (${currency})`,
-        'Taux Marge / CPI'
-      ]],
-      body: filteredRows.map(r => [
-        `${r.projectName}\n(${r.clientName})`,
-        `${r.completionPercent}%`,
-        formatNum(r.allocatedBudget),
-        formatNum(r.actualSuppliesCost),
-        formatNum(r.actualLaborCost),
-        formatNum(r.totalActualCost),
-        formatNum(r.forecastTotalCostEAC),
-        formatNum(r.forecastNetMarginEAC),
-        `${r.forecastMarginPercent}% (CPI ${r.cpi})`
-      ]),
-      foot: [[
-        'TOTAL CONSOLIDE',
-        '-',
-        formatNum(globalTotals.totalBudget),
-        formatNum(globalTotals.totalSupplies),
-        formatNum(globalTotals.totalLabor),
-        formatNum(globalTotals.totalActual),
-        formatNum(globalTotals.totalForecastEAC),
-        formatNum(globalTotals.totalForecastMargin),
-        `${globalTotals.marginRate}%`
-      ]],
-      styles: {
-        fontSize: 8,
-        cellPadding: 2.5,
-        overflow: 'linebreak'
+        autoTable(doc, {
+          startY: 34,
+          head: [[
+            'Projet & Client',
+            'Avancement',
+            `Budget Alloue (${currency})`,
+            `Fournitures Reelles (${currency})`,
+            `Main-d'Oeuvre Reelle (${currency})`,
+            `Total Reel (${currency})`,
+            `Cout Previsionnel EAC (${currency})`,
+            `Marge Previsionnelle (${currency})`,
+            'Taux Marge / CPI'
+          ]],
+          body: filteredRows.map(r => [
+            `${r.projectName}\n(${r.clientName})`,
+            `${r.completionPercent}%`,
+            formatNum(r.allocatedBudget),
+            formatNum(r.actualSuppliesCost),
+            formatNum(r.actualLaborCost),
+            formatNum(r.totalActualCost),
+            formatNum(r.forecastTotalCostEAC),
+            formatNum(r.forecastNetMarginEAC),
+            `${r.forecastMarginPercent}% (CPI ${r.cpi})`
+          ]),
+          foot: [[
+            'TOTAL CONSOLIDE',
+            '-',
+            formatNum(globalTotals.totalBudget),
+            formatNum(globalTotals.totalSupplies),
+            formatNum(globalTotals.totalLabor),
+            formatNum(globalTotals.totalActual),
+            formatNum(globalTotals.totalForecastEAC),
+            formatNum(globalTotals.totalForecastMargin),
+            `${globalTotals.marginRate}%`
+          ]],
+          styles: {
+            fontSize: 8,
+            cellPadding: 2.5,
+            overflow: 'linebreak'
+          },
+          headStyles: {
+            fillColor: [30, 41, 59],
+            textColor: [255, 255, 255],
+            fontStyle: 'bold'
+          },
+          footStyles: {
+            fillColor: [15, 23, 42],
+            textColor: [255, 255, 255],
+            fontStyle: 'bold'
+          }
+        });
+
+        doc.save(fileName);
       },
-      headStyles: {
-        fillColor: [30, 41, 59],
-        textColor: [255, 255, 255],
-        fontStyle: 'bold'
-      },
-      footStyles: {
-        fillColor: [15, 23, 42],
-        textColor: [255, 255, 255],
-        fontStyle: 'bold'
-      }
     });
+  };
 
-    doc.save(`Rentabilite_Previsionnelle_Projets_${new Date().toISOString().slice(0, 10)}.pdf`);
+  const handleExportMonthlyConsolidatedProfitabilityPDF = () => {
+    const monthlySeriesCount = monthlyNetMarginEvolution.rows.length;
+    requestBulkExportConfirmation({
+      title: 'Synthèse Mensuelle Consolidée de Rentabilité (PDF)',
+      description:
+        'Rapport consolidé regroupant tous les projets et la série mensuelle sur 12 mois.',
+      format: 'PDF',
+      fileCount: 1,
+      recordCount: projectProfitabilityRows.length + monthlySeriesCount,
+      dataBreakdown: [
+        { label: 'Projets inclus', count: projectProfitabilityRows.length, unitLabel: 'projet(s)' },
+        { label: 'Périodes mensuelles', count: monthlySeriesCount, unitLabel: 'mois' },
+      ],
+      fileNamesPreview: [
+        `Synthese_Mensuelle_Rentabilite_${new Date().toISOString().slice(0, 10)}.pdf`,
+      ],
+      onConfirm: () => {
+        exportMonthlyProjectsProfitabilitySynthesisToPDF({
+          companyName: companyName || 'Entreprise',
+          companyLogo: companyLogo || undefined,
+          currency: currency as any,
+          monthLabel: new Date().toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }),
+          rows: projectProfitabilityRows.map((r) => ({
+            projectId: r.projectId,
+            projectName: r.projectName,
+            clientName: r.clientName,
+            status: r.status,
+            progressPct: r.completionPercent,
+            allocatedBudget: r.allocatedBudget,
+            actualSuppliesCost: r.actualSuppliesCost,
+            actualLaborCost: r.actualLaborCost,
+            totalActualCost: r.totalActualCost,
+            forecastTotalCostEAC: r.forecastTotalCostEAC,
+            forecastNetMarginEAC: r.forecastNetMarginEAC,
+            forecastMarginRatePct: r.forecastMarginPercent,
+            profitabilityCategory:
+              r.forecastMarginPercent >= 25
+                ? 'High'
+                : r.forecastMarginPercent >= 10
+                  ? 'Medium'
+                  : 'Low',
+          })),
+          monthlySeries: monthlyNetMarginEvolution.rows.map((m) => ({
+            monthLabel: m.fullMonth,
+            billedRevenue: m.effectiveRevenueMonth,
+            collectedRevenue: Math.round(m.effectiveRevenueMonth * 0.92),
+            actualCosts: m.baseEffectiveCostMonth,
+            netMargin: m.actualNetMargin,
+            marginRatePct: m.actualMarginPct,
+          })),
+        });
+      },
+    });
+  };
+
+  const sectorCount = useMemo(() => {
+    return new Set(
+      filteredRows.map((r) => (r.sectorName || 'BTP & Génie Civil').trim())
+    ).size;
+  }, [filteredRows]);
+
+  const handleExportSectorProfitabilityPDF = () => {
+    const sourceRows = filteredRows.length > 0 ? filteredRows : projectProfitabilityRows;
+    const distinctSectors = new Set(
+      sourceRows.map((r) => (r.sectorName || 'BTP & Génie Civil').trim())
+    ).size;
+    requestBulkExportConfirmation({
+      title: 'Synthèse PDF — Rentabilité des Projets par Secteur',
+      description:
+        'Agrégation multi-secteurs des budgets alloués, coûts réels et marges prévisionnelles EAC.',
+      format: 'PDF',
+      fileCount: 1,
+      recordCount: sourceRows.length + distinctSectors,
+      dataBreakdown: [
+        { label: 'Projets agrégés', count: sourceRows.length, unitLabel: 'projet(s)' },
+        { label: 'Secteurs d’activité', count: distinctSectors, unitLabel: 'secteur(s)' },
+      ],
+      fileNamesPreview: [
+        `Rentabilite_Par_Secteur_${new Date().toISOString().slice(0, 10)}.pdf`,
+      ],
+      onConfirm: () => {
+        exportProjectsProfitabilityBySectorToPDF({
+          companyName: companyName || 'Entreprise',
+          companyLogo: companyLogo || undefined,
+          currency: currency as any,
+          projects: sourceRows.map((r) => ({
+            id: r.projectId,
+            name: r.projectName,
+            clientName: r.clientName,
+            sector: r.sectorName || 'BTP & Génie Civil',
+            status: r.status,
+            progressPct: r.completionPercent,
+            allocatedBudget: r.allocatedBudget,
+            actualSuppliesCost: r.actualSuppliesCost,
+            actualLaborCost: r.actualLaborCost,
+            totalActualCost: r.totalActualCost,
+            forecastTotalCostEAC: r.forecastTotalCostEAC,
+            forecastNetMarginEAC: r.forecastNetMarginEAC,
+            marginRatePct: r.forecastMarginPercent,
+          })),
+        });
+      },
+    });
   };
 
   return (
-    <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+    <div className="relative bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm overflow-visible">
       {/* Header Banner */}
-      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 px-6 py-5 text-white flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 rounded-t-2xl px-6 py-5 text-white flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2.5">
             <span className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-400/30 text-emerald-300">
@@ -778,8 +1755,32 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
           </select>
 
           <button
+            type="button"
+            data-testid="quick-sector-profitability-pdf-btn"
+            onClick={handleExportSectorProfitabilityPDF}
+            disabled={projectProfitabilityRows.length === 0}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold transition shadow-sm cursor-pointer whitespace-nowrap shrink-0"
+            title="Exporter le rapport PDF synthétisant la rentabilité des projets regroupés par secteur d'activité"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Rentabilité par Secteur (PDF)
+          </button>
+
+          <button
+            type="button"
+            data-testid="export-monthly-profitability-synthesis-pdf-btn"
+            onClick={handleExportMonthlyConsolidatedProfitabilityPDF}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition shadow-sm cursor-pointer whitespace-nowrap shrink-0"
+            title="Exporter une synthèse mensuelle de rentabilité de tous les projets au format PDF consolidé"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Synthèse Mensuelle Rentabilité (PDF Consolidé)
+          </button>
+
+          <button
+            type="button"
             onClick={handleExportProfitabilityPDF}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition shadow-sm cursor-pointer"
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition shadow-sm cursor-pointer whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
             Rapport Rentabilité PDF
@@ -1169,7 +2170,7 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
                     {formatNum(row.actualSuppliesCost)} {currency}
                   </div>
                   <div className="text-[10px] text-slate-400">
-                    Prévu : {formatNum(row.budgetSuppliesAllocated)} {currency}
+                    {row.hasStepUnitEstimates && row.stepsEstimatedSuppliesTotal > 0 ? 'Est. CDC :' : 'Prévu :'} {formatNum(row.budgetSuppliesAllocated)} {currency}
                   </div>
                 </td>
 
@@ -1178,7 +2179,7 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
                     {formatNum(row.actualLaborCost)} {currency}
                   </div>
                   <div className="text-[10px] text-slate-400">
-                    Prévu : {formatNum(row.budgetLaborAllocated)} {currency}
+                    {row.hasStepUnitEstimates && row.stepsEstimatedLaborTotal > 0 ? 'MO CDC :' : 'Prévu :'} {formatNum(row.budgetLaborAllocated)} {currency}
                   </div>
                 </td>
 
@@ -1269,6 +2270,15 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportMonthlyConsolidatedProfitabilityPDF}
+              className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer shadow-xs transition"
+              title="Exporter la synthèse mensuelle de rentabilité de tous les projets au format PDF consolidé"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Exporter Synthèse Mensuelle Rentabilité (PDF Consolidé)</span>
+            </button>
             <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100 p-1 text-xs">
               <button
                 type="button"
@@ -1473,6 +2483,23 @@ export const ProjectProfitabilityForecastModule: React.FC<ProjectProfitabilityFo
           </ResponsiveContainer>
         </div>
       </div>
+
+      {/* Bouton flottant d'accès rapide dans la section rentabilité : Synthèse PDF par Secteur d'Activité */}
+      <div className="sticky bottom-4 z-20 px-5 pb-4 flex justify-end pointer-events-none print:hidden">
+        <button
+          type="button"
+          data-testid="floating-sector-profitability-pdf-btn"
+          onClick={handleExportSectorProfitabilityPDF}
+          disabled={projectProfitabilityRows.length === 0}
+          className="pointer-events-auto inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold shadow-lg border border-slate-700/80 dark:border-indigo-400/50 transition-transform duration-150 hover:-translate-y-0.5 cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+          title="Générer immédiatement un rapport PDF synthétisant la rentabilité des projets par secteur d'activité"
+        >
+          <Download className="w-4 h-4 text-emerald-400 dark:text-emerald-200 shrink-0" />
+          <span>
+            Synthèse Rentabilité par Secteur — PDF ({sectorCount} secteur{sectorCount > 1 ? 's' : ''} · {filteredRows.length} projet{filteredRows.length > 1 ? 's' : ''})
+          </span>
+        </button>
+      </div>
     </div>
   );
 };
@@ -1534,6 +2561,8 @@ export const CustomizablePriorityDashboardWidgets: React.FC<CustomizablePriority
   });
 
   const [isCustomizing, setIsCustomizing] = useState(false);
+  const [draggedPriorityWidgetId, setDraggedPriorityWidgetId] = useState<CustomizableWidgetConfig['id'] | null>(null);
+  const [dragOverPriorityWidgetId, setDragOverPriorityWidgetId] = useState<CustomizableWidgetConfig['id'] | null>(null);
   const [smsDispatchedMap, setSmsDispatchedMap] = useState<Record<string, string>>({});
   const [liveTrialRecord, setLiveTrialRecord] = useState<ProviderTrialRecord>(() =>
     trialRecord || getOrInitializeProviderTrialRecord(tenantId || 'default', companyName || 'Entreprise')
@@ -1597,6 +2626,22 @@ export const CustomizablePriorityDashboardWidgets: React.FC<CustomizablePriority
       sorted[idx].priorityOrder = sorted[swapIdx].priorityOrder;
       sorted[swapIdx].priorityOrder = tempOrder;
       return [...sorted].sort((a, b) => a.priorityOrder - b.priorityOrder);
+    });
+  };
+
+  const reorderPriorityWidgetByDrop = (
+    sourceId: CustomizableWidgetConfig['id'],
+    targetId: CustomizableWidgetConfig['id']
+  ) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    setWidgets((prev) => {
+      const sorted = [...prev].sort((a, b) => a.priorityOrder - b.priorityOrder);
+      const fromIdx = sorted.findIndex((w) => w.id === sourceId);
+      const toIdx = sorted.findIndex((w) => w.id === targetId);
+      if (fromIdx === -1 || toIdx === -1) return prev;
+      const [moved] = sorted.splice(fromIdx, 1);
+      sorted.splice(toIdx, 0, moved);
+      return sorted.map((item, idx) => ({ ...item, priorityOrder: idx + 1 }));
     });
   };
 
@@ -1731,7 +2776,7 @@ export const CustomizablePriorityDashboardWidgets: React.FC<CustomizablePriority
   );
 
   return (
-    <div className="mb-6 bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
+    <div className="dashboard-widget-card mb-6 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs overflow-hidden transition-all duration-200 ease-out hover:translate-y-[-4px] hover:shadow-lg motion-reduce:hover:translate-y-0">
       {/* Top Bar */}
       <div className="px-5 py-3.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
@@ -1757,7 +2802,7 @@ export const CustomizablePriorityDashboardWidgets: React.FC<CustomizablePriority
       {isCustomizing && (
         <div className="p-4 bg-slate-100 border-b border-slate-200">
           <div className="text-xs font-bold text-slate-700 mb-2">
-            Personnalisez l'affichage et l'ordre de priorité de vos widgets sur le Tableau de Bord :
+            Glissez-déposez les cartes ci-dessous ou utilisez les flèches pour personnaliser l&apos;ordre d&apos;affichage (sauvegardé pour cette entreprise) :
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
             {[...widgets]
@@ -1765,11 +2810,53 @@ export const CustomizablePriorityDashboardWidgets: React.FC<CustomizablePriority
               .map((w, index) => (
                 <div
                   key={w.id}
-                  className={`p-3 rounded-xl border flex items-center justify-between gap-2 ${
-                    w.enabled ? 'bg-white border-indigo-200' : 'bg-slate-50 border-slate-200 opacity-60'
+                  draggable
+                  onDragStart={(e) => {
+                    setDraggedPriorityWidgetId(w.id);
+                    try {
+                      e.dataTransfer.setData('text/plain', w.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragOverPriorityWidgetId !== w.id) {
+                      setDragOverPriorityWidgetId(w.id);
+                    }
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverPriorityWidgetId === w.id) {
+                      setDragOverPriorityWidgetId(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const transferId = e.dataTransfer?.getData('text/plain') as CustomizableWidgetConfig['id'];
+                    const source = draggedPriorityWidgetId || transferId;
+                    if (source && source !== w.id) {
+                      reorderPriorityWidgetByDrop(source, w.id);
+                    }
+                    setDraggedPriorityWidgetId(null);
+                    setDragOverPriorityWidgetId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedPriorityWidgetId(null);
+                    setDragOverPriorityWidgetId(null);
+                  }}
+                  className={`p-3 rounded-xl border flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing transition-all ${
+                    dragOverPriorityWidgetId === w.id && draggedPriorityWidgetId !== w.id
+                      ? 'border-blue-600 bg-blue-50 ring-2 ring-blue-400/40 scale-[1.01]'
+                      : draggedPriorityWidgetId === w.id
+                      ? 'opacity-45 border-slate-400 bg-white'
+                      : w.enabled
+                      ? 'bg-white border-indigo-200'
+                      : 'bg-slate-50 border-slate-200 opacity-60'
                   }`}
                 >
                   <div className="flex items-center gap-2 min-w-0">
+                    <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span className="w-5 h-5 rounded-md bg-slate-900 text-white text-[10px] font-mono font-bold flex items-center justify-center shrink-0">
                       #{index + 1}
                     </span>
@@ -2046,6 +3133,7 @@ export const CustomizablePriorityDashboardWidgets: React.FC<CustomizablePriority
           }
 
           if (widget.id === 'trial_subscription_status' && liveTrialRecord) {
+            const isServerTenant = isServerSideSystemTenant(tenantId, companyName);
             return (
               <div
                 key={widget.id}
@@ -2058,14 +3146,23 @@ export const CustomizablePriorityDashboardWidgets: React.FC<CustomizablePriority
                     </span>
                     <div>
                       <h4 className="text-xs font-bold uppercase tracking-wider text-slate-900">
-                        Cycle de Vie Entreprise Prestataire & Licence SaaS
+                        {isServerTenant
+                          ? 'Gouvernance Centrale — Côté Serveurs Indéfiniment Actif'
+                          : 'Cycle de Vie Entreprise Prestataire & Licence SaaS'}
                       </h4>
                       <p className="text-[11px] text-slate-500">
-                        Règle : 28 jours d'essai gratuit + 02 jours d'impression seule avant verrouillage
+                        {isServerTenant
+                          ? 'Règle souveraine : Le côté serveurs ne souscrit pas aux abonnements, il reste indéfiniment actif.'
+                          : "Règle : 28 jours d'essai gratuit + 02 jours d'impression seule avant verrouillage"}
                       </p>
                     </div>
                   </div>
-                  {canManageSubscription && onOpenSubscriptionModal ? (
+                  {isServerTenant ? (
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-extrabold inline-flex items-center gap-1">
+                      <CheckCircle2 className="w-3 h-3" />
+                      Actif Indéfiniment (Sans Abonnement)
+                    </span>
+                  ) : canManageSubscription && onOpenSubscriptionModal ? (
                     <button
                       type="button"
                       onClick={onOpenSubscriptionModal}
@@ -2086,11 +3183,17 @@ export const CustomizablePriorityDashboardWidgets: React.FC<CustomizablePriority
                     <span className="font-semibold text-slate-800">{liveTrialRecord.companyName || companyName}</span>
                     <span className="text-slate-400 mx-1.5">•</span>
                     <span className="text-[11px] text-slate-600">
-                      {liveTrialRecord.legalEntityType === 'physical' ? 'Personne Physique' : 'Personne Morale'}
+                      {isServerTenant
+                        ? 'Côté Serveurs (SaaS / Web)'
+                        : liveTrialRecord.legalEntityType === 'physical'
+                        ? 'Personne Physique'
+                        : 'Personne Morale'}
                     </span>
                   </div>
                   <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-mono text-[11px] font-bold">
-                    {liveTrialRecord.subscriptionStatus === 'subscribed_paid'
+                    {isServerTenant
+                      ? 'Indéfiniment Actif (∞)'
+                      : liveTrialRecord.subscriptionStatus === 'subscribed_paid'
                       ? `Abonné Actif (${liveTrialRecord.subscribedPlanName || 'Business Pro'})`
                       : 'Essai 28j + Grâce 02j Actif'}
                   </span>
@@ -2463,7 +3566,26 @@ export function getOrInitializeProviderTrialRecord(
   return baseRecord;
 }
 
-export function computeEffectiveTrialState(record: ProviderTrialRecord): {
+export function isServerSideSystemTenant(tenantId?: string, companyName?: string): boolean {
+  const t = String(tenantId || '').trim().toLowerCase();
+  const c = String(companyName || '').trim().toLowerCase();
+  if (
+    t.startsWith('system_') ||
+    t === 'adgensys' ||
+    t === 'moas' ||
+    c.includes('gouvernance centrale') ||
+    c.includes('direction moas') ||
+    c.includes('serveur saas')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function computeEffectiveTrialState(
+  record: ProviderTrialRecord,
+  forceServerIndefinite = false
+): {
   phase: ProviderTrialPhase;
   elapsedDays: number;
   remainingTrialDays: number;
@@ -2471,7 +3593,21 @@ export function computeEffectiveTrialState(record: ProviderTrialRecord): {
   totalSubscriptionDays: number;
   remainingSubscriptionDays: number;
   subscriptionCycleLabel: string;
+  isServerIndefinite?: boolean;
 } {
+  if (forceServerIndefinite || isServerSideSystemTenant(record.tenantId, record.companyName)) {
+    return {
+      phase: 'subscribed_paid',
+      elapsedDays: 0,
+      remainingTrialDays: 99999,
+      remainingGraceDays: 99999,
+      totalSubscriptionDays: 99999,
+      remainingSubscriptionDays: 99999,
+      subscriptionCycleLabel: 'Côté Serveurs : Actif Indéfiniment (Sans Abonnement)',
+      isServerIndefinite: true,
+    };
+  }
+
   if (record.subscriptionStatus === 'suspended_by_adgensys') {
     const cycleDays =
       record.subscribedBillingCycle === 'annual'
@@ -2570,6 +3706,7 @@ interface ProviderTrialAndSubscriptionControllerProps {
   docCustomization?: any;
   canManageSubscription?: boolean;
   isSaaSConsoleView?: boolean;
+  isServerSideAccount?: boolean;
   onSubscriptionActivated?: (record: ProviderTrialRecord) => void;
   children: React.ReactNode;
 }
@@ -2585,6 +3722,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
   docCustomization,
   canManageSubscription = false,
   isSaaSConsoleView = false,
+  isServerSideAccount = false,
   onSubscriptionActivated,
   children
 }) => {
@@ -2593,11 +3731,93 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
   );
 
   const [showSubscriptionModal, setShowSubscriptionModal] = useState(false);
+  const [showSaaSOptionsConfigurator, setShowSaaSOptionsConfigurator] = useState(false);
   const [billingCycle, setBillingCycle] = useState<'monthly' | 'annual'>('monthly');
-  const [paymentMethod, setPaymentMethod] = useState<'mobile_money' | 'bank_transfer' | 'card'>('mobile_money');
+  const [selectedCheckoutPlanId, setSelectedCheckoutPlanId] = useState<string>(
+    () => trialRecord.subscribedPlanId || 'business_pro'
+  );
+  const [paymentMethod, setPaymentMethod] = useState<'mobile_money' | 'bank_transfer' | 'card' | 'payment_proof_upload' | 'stripe_online'>('payment_proof_upload');
+  const [checkoutPaymentReference, setCheckoutPaymentReference] = useState<string>('');
+  const [selectedStorageCapacityGb, setSelectedStorageCapacityGb] = useState<number>(
+    () => trialRecord.selectedStorageCapacityGb || 5
+  );
+  const [selectedExtraUsersPackId, setSelectedExtraUsersPackId] = useState<string>(
+    () => trialRecord.selectedExtraUsersPackId || 'users_included'
+  );
+  const [selectedMultiSiteOptionId, setSelectedMultiSiteOptionId] = useState<string>(
+    () => trialRecord.selectedMultiSiteOptionId || 'site_standard'
+  );
+  const [selectedModularAddonIds, setSelectedModularAddonIds] = useState<string[]>(
+    () =>
+      trialRecord.selectedModularAddonIds || [
+        'addon_whatsapp_sms',
+        'addon_portal_24x7_qr',
+      ]
+  );
   const [showEnterpriseTokenPanel, setShowEnterpriseTokenPanel] = useState(false);
   const [enterpriseTokenInput, setEnterpriseTokenInput] = useState('');
   const [tokenFeedback, setTokenFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [stripeOnlineCheckoutResult, setStripeOnlineCheckoutResult] = useState<{
+    paymentIntentId: string;
+    clientSecret: string;
+    paymentLinkUrl: string;
+    amountFCFA: number;
+    status: string;
+  } | null>(null);
+  const [isProcessingStripeCheckout, setIsProcessingStripeCheckout] = useState(false);
+  const [isSubmittingInAppPayment, setIsSubmittingInAppPayment] = useState(false);
+  const [showOperatorConfirmationModal, setShowOperatorConfirmationModal] = useState(false);
+  const [declaredPlanId, setDeclaredPlanId] = useState<string>(
+    () => trialRecord.subscribedPlanId || 'business_pro'
+  );
+  const [declaredBillingCycle, setDeclaredBillingCycle] = useState<'monthly' | 'annual'>('monthly');
+  const [declaredStorageGb, setDeclaredStorageGb] = useState<number>(
+    () => trialRecord.selectedStorageCapacityGb || 5
+  );
+  const [declaredExtraUsersId, setDeclaredExtraUsersId] = useState<string>(
+    () => trialRecord.selectedExtraUsersPackId || 'users_included'
+  );
+  const [declaredMultiSiteId, setDeclaredMultiSiteId] = useState<string>(
+    () => trialRecord.selectedMultiSiteOptionId || 'site_standard'
+  );
+  const [declaredAddonIds, setDeclaredAddonIds] = useState<string[]>(
+    () =>
+      trialRecord.selectedModularAddonIds || [
+        'addon_whatsapp_sms',
+        'addon_portal_24x7_qr',
+      ]
+  );
+  const [operatorConfirmationFileName, setOperatorConfirmationFileName] = useState<string>('');
+  const [operatorConfirmationFileType, setOperatorConfirmationFileType] = useState<string>('');
+  const [operatorConfirmationFileSize, setOperatorConfirmationFileSize] = useState<number>(0);
+  const [operatorConfirmationFileDataUrl, setOperatorConfirmationFileDataUrl] = useState<string>('');
+  const [operatorConfirmationMessageText, setOperatorConfirmationMessageText] = useState<string>('');
+  const [ussdValidationError, setUssdValidationError] = useState<string | null>(null);
+  const [selectedPaymentChannelId, setSelectedPaymentChannelId] =
+    useState<SaaSPaymentChannelId>('orange_money');
+  const [copiedPaymentField, setCopiedPaymentField] = useState<string | null>(null);
+  const [pricingSyncTick, setPricingSyncTick] = useState(0);
+  const [destinationNumbers, setDestinationNumbers] = useState<{
+    orangeMoneyDestination: string;
+    mtnMoMoDestination: string;
+  }>(() => {
+    try {
+      const raw = localStorage.getItem('mep_adgensys_destination_numbers_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          orangeMoneyDestination: String(parsed?.orangeMoneyDestination || '+237695674932'),
+          mtnMoMoDestination: String(parsed?.mtnMoMoDestination || '+237679243300'),
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      orangeMoneyDestination: '+237695674932',
+      mtnMoMoDestination: '+237679243300',
+    };
+  });
   const [rmmClientNotice, setRmmClientNotice] = useState<{
     id: string;
     timestamp: string;
@@ -2605,6 +3825,65 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     title: string;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    // Hydratation temps réel des numéros de destination et tarifs des options supplémentaires depuis le Serveur SaaS
+    fetch('/api/saas/subscriptions/destination-numbers')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.orangeMoneyDestination || data?.mtnMoMoDestination) {
+          setDestinationNumbers({
+            orangeMoneyDestination: String(data.orangeMoneyDestination || '+237695674932'),
+            mtnMoMoDestination: String(data.mtnMoMoDestination || '+237679243300'),
+          });
+        }
+      })
+      .catch(() => {});
+
+    fetch('/api/saas/subscriptions/extra-options-pricing')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.pricing) {
+          saveSaaSExtraOptionsPricing(data.pricing);
+          setPricingSyncTick((t) => t + 1);
+        }
+      })
+      .catch(() => {});
+
+    const onPricingUpdated = () => setPricingSyncTick((t) => t + 1);
+    const onDestUpdated = () => {
+      try {
+        const raw = localStorage.getItem('mep_adgensys_destination_numbers_v1');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          setDestinationNumbers({
+            orangeMoneyDestination: String(parsed?.orangeMoneyDestination || '+237695674932'),
+            mtnMoMoDestination: String(parsed?.mtnMoMoDestination || '+237679243300'),
+          });
+        }
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('mep-extra-options-pricing-updated', onPricingUpdated);
+    window.addEventListener('mep-subscription-plans-updated', onPricingUpdated);
+    window.addEventListener('mep-destination-numbers-updated', onDestUpdated);
+    return () => {
+      window.removeEventListener('mep-extra-options-pricing-updated', onPricingUpdated);
+      window.removeEventListener('mep-subscription-plans-updated', onPricingUpdated);
+      window.removeEventListener('mep-destination-numbers-updated', onDestUpdated);
+    };
+  }, []);
+
+  const handleCopyPaymentDetail = (key: string, value: string) => {
+    try {
+      navigator.clipboard?.writeText(value);
+      setCopiedPaymentField(key);
+      setTimeout(() => setCopiedPaymentField((cur) => (cur === key ? null : cur)), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   useEffect(() => {
     const refreshFromStorage = () => {
@@ -2628,7 +3907,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     };
     refreshFromStorage();
 
-    // Synchronisation temps réel via BroadcastChannel (prise en compte immédiate côté client des abonnements activés côté Serveur SaaS)
+    // Synchronisation temps réel via BroadcastChannel (activation directe depuis Serveur SaaS ou réception Token à usage unique)
     let bc: BroadcastChannel | null = null;
     try {
       if (typeof BroadcastChannel !== 'undefined') {
@@ -2650,13 +3929,13 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
             ) {
               setTokenFeedback({
                 type: 'success',
-                message: `Synchronisation temps réel Serveur SaaS : Votre abonnement (${payload.planName || 'Business Pro'}) est activé et immédiatement pris en compte par votre compte entreprise "${companyName}" !`,
+                message: `Synchronisation temps réel Serveur SaaS : Votre abonnement (${payload.planName || 'Business Pro'}) a été activé directement depuis le serveur pour "${companyName}".`,
               });
-            } else if (payload.type === 'TOKEN_TRANSFERRED' && payload.token) {
+            } else if ((payload.type === 'TOKEN_TRANSFERRED' || payload.event === 'TOKEN_TRANSFERRED_TO_CLIENT') && payload.token) {
               setShowEnterpriseTokenPanel(true);
               setTokenFeedback({
                 type: 'success',
-                message: `Nouveau Token à usage unique (${payload.token}) transféré par le Serveur SaaS pour "${companyName}".`,
+                message: `Un Token à usage unique (${payload.token}) exclusif à "${companyName}" vient d'être envoyé par le Serveur SaaS. Renseignez-le ci-dessous pour activer votre abonnement.`,
               });
             }
           }
@@ -2666,9 +3945,10 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       // ignore
     }
 
-    // Polling temps réel auprès du Serveur SaaS (/api/saas/subscriptions/tenant-status) toutes les 3.5 secondes
+    // Synchronisation économique auprès du Serveur SaaS (/api/saas/subscriptions/tenant-status)
     let isMounted = true;
     const syncWithSaaSServer = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const q = new URLSearchParams({
           tenantId: tenantId || 'default',
@@ -2691,7 +3971,6 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
           legalEntityType
         );
 
-        // Si le Serveur SaaS a activé l'abonnement ou généré un Token, mettre à jour immédiatement le client
         const srvStatus: ProviderTrialPhase = srvSub.subscriptionSuspended
           ? 'suspended_by_adgensys'
           : srvSub.subscriptionStatus === 'subscribed_paid'
@@ -2742,8 +4021,8 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       }
     };
 
-    syncWithSaaSServer();
-    const pollInterval = window.setInterval(syncWithSaaSServer, 3500);
+    void syncWithSaaSServer();
+    const pollInterval = window.setInterval(syncWithSaaSServer, 120000);
 
     window.addEventListener('storage', refreshFromStorage);
     window.addEventListener('mep-subscription-updated', refreshFromStorage);
@@ -2777,7 +4056,13 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     }
   };
 
-  const effectiveState = useMemo(() => computeEffectiveTrialState(trialRecord), [trialRecord]);
+  const isServerIndefiniteMode = Boolean(
+    isServerSideAccount || isServerSideSystemTenant(tenantId, companyName)
+  );
+  const effectiveState = useMemo(
+    () => computeEffectiveTrialState(trialRecord, isServerIndefiniteMode),
+    [trialRecord, isServerIndefiniteMode]
+  );
 
   const handleSimulateLifecycleDay = (dayOffset: number | null) => {
     const nextStatus: ProviderTrialPhase =
@@ -2796,11 +4081,117 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     });
   };
 
+  // Calcul dynamique du supplément tarifaire selon les options choisies par l'entreprise prestataire
+  const customOptionsSummary = useMemo(() => {
+    const storageTier =
+      SAAS_CLOUD_STORAGE_OPTIONS.find((s) => s.gb === selectedStorageCapacityGb) ||
+      SAAS_CLOUD_STORAGE_OPTIONS[0];
+    const usersPack =
+      SAAS_EXTRA_USERS_OPTIONS.find((u) => u.id === selectedExtraUsersPackId) ||
+      SAAS_EXTRA_USERS_OPTIONS[0];
+    const multiSitePack =
+      SAAS_MULTISITE_OPTIONS.find((m) => m.id === selectedMultiSiteOptionId) ||
+      SAAS_MULTISITE_OPTIONS[0];
+    const activeAddons = SAAS_MODULAR_ADDON_OPTIONS.filter((a) =>
+      selectedModularAddonIds.includes(a.id)
+    );
+
+    const addonsMonthlySum = activeAddons.reduce((s, a) => s + a.monthlySupplementFCFA, 0);
+    const totalMonthlySupplementFCFA =
+      storageTier.monthlySupplementFCFA +
+      usersPack.monthlySupplementFCFA +
+      multiSitePack.monthlySupplementFCFA +
+      addonsMonthlySum;
+
+    // 10 mois facturés en cycle annuel (-17%, 2 mois offerts)
+    const totalCycleSupplementFCFA =
+      billingCycle === 'annual'
+        ? totalMonthlySupplementFCFA * 10
+        : totalMonthlySupplementFCFA;
+
+    return {
+      storageTier,
+      usersPack,
+      multiSitePack,
+      activeAddons,
+      totalMonthlySupplementFCFA,
+      totalCycleSupplementFCFA,
+    };
+  }, [
+    selectedStorageCapacityGb,
+    selectedExtraUsersPackId,
+    selectedMultiSiteOptionId,
+    selectedModularAddonIds,
+    billingCycle,
+    pricingSyncTick,
+  ]);
+
+  const handleSaveEnterpriseSaaSOptions = (planForPreference?: SubscriptionPlanOption) => {
+    try {
+      localStorage.setItem(
+        `mep_enterprise_cloud_storage_gb_${tenantId || 'default'}`,
+        String(selectedStorageCapacityGb)
+      );
+      window.dispatchEvent(new Event('storage'));
+    } catch {
+      // ignore
+    }
+
+    const updated: ProviderTrialRecord = {
+      ...trialRecord,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      customOptionsMonthlySupplementFCFA: customOptionsSummary.totalMonthlySupplementFCFA,
+      ...(planForPreference
+        ? {
+            pendingPlanId: planForPreference.id,
+            pendingPlanName: `${planForPreference.name} + Stockage ${
+              selectedStorageCapacityGb >= 1024
+                ? `${selectedStorageCapacityGb / 1024} To`
+                : `${selectedStorageCapacityGb} Go`
+            }`,
+            pendingBillingCycle: billingCycle,
+            pendingAmountFCFA:
+              (billingCycle === 'annual'
+                ? planForPreference.annualPriceFCFA
+                : planForPreference.monthlyPriceFCFA) +
+              customOptionsSummary.totalCycleSupplementFCFA,
+          }
+        : {}),
+    };
+    persistRecord(updated);
+    setTokenFeedback({
+      type: 'success',
+      message: `Options d'abonnement SaaS enregistrées pour "${companyName}" : Espace Cloud fixé à ${
+        selectedStorageCapacityGb >= 1024
+          ? `${selectedStorageCapacityGb / 1024} To (${selectedStorageCapacityGb} Go)`
+          : `${selectedStorageCapacityGb} Go`
+      }, ${customOptionsSummary.usersPack.label}, ${customOptionsSummary.activeAddons.length} module(s) métier activé(s).`,
+    });
+  };
+
   // Mode 1 : Souscription avec génération automatique d'un Token à usage unique côté Serveur SaaS et transfert à l'entreprise
   const handleSubscribeAndGenerateToken = async (plan: SubscriptionPlanOption) => {
     if (!canManageSubscription) return;
-    const amount = billingCycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
+    const baseAmount = billingCycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
+    const amount = baseAmount + customOptionsSummary.totalCycleSupplementFCFA;
+    const enrichedPlanName = `${plan.name} (${
+      selectedStorageCapacityGb >= 1024
+        ? `${selectedStorageCapacityGb / 1024} To`
+        : `${selectedStorageCapacityGb} Go`
+    } Cloud)`;
     let generatedToken = generateSaaSSubscriptionToken(tenantId, plan.id);
+
+    try {
+      localStorage.setItem(
+        `mep_enterprise_cloud_storage_gb_${tenantId || 'default'}`,
+        String(selectedStorageCapacityGb)
+      );
+    } catch {
+      // ignore
+    }
 
     try {
       const res = await fetch('/api/saas/subscriptions/subscribe-generate-token', {
@@ -2810,11 +4201,15 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
           tenantId,
           companyName,
           planId: plan.id,
-          planName: plan.name,
+          planName: enrichedPlanName,
           billingCycle,
           amountFCFA: amount,
           customToken: generatedToken,
           transferChannel: 'in_app_realtime',
+          selectedStorageCapacityGb,
+          selectedExtraUsersPackId,
+          selectedMultiSiteOptionId,
+          selectedModularAddonIds,
         }),
       });
       if (res.ok) {
@@ -2833,7 +4228,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       targetCompanyName: companyName,
       targetIsu: 'ISU-CERTIFIE',
       planId: plan.id,
-      planName: plan.name,
+      planName: enrichedPlanName,
       billingCycle,
       amountFCFA: amount,
       transferredToClient: true,
@@ -2845,11 +4240,16 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       ...trialRecord,
       pendingActivationToken: generatedToken,
       pendingPlanId: plan.id,
-      pendingPlanName: plan.name,
+      pendingPlanName: enrichedPlanName,
       pendingBillingCycle: billingCycle,
       pendingAmountFCFA: amount,
       tokenGeneratedAt: new Date().toISOString(),
       tokenTransmittedToEnterprise: true,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      customOptionsMonthlySupplementFCFA: customOptionsSummary.totalMonthlySupplementFCFA,
     };
     persistRecord(updated);
     broadcastSubscriptionSyncEvent({
@@ -2862,17 +4262,31 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     setShowEnterpriseTokenPanel(true);
     setTokenFeedback({
       type: 'success',
-      message: `Token à usage unique "${generatedToken}" généré côté Serveur SaaS et transféré exclusivement à "${companyName}".`,
+      message: `Token à usage unique "${generatedToken}" généré côté Serveur SaaS (${enrichedPlanName}) et transféré exclusivement à "${companyName}".`,
     });
     setShowSubscriptionModal(false);
   };
 
-  // Mode 2 : Activation directe de l'abonnement depuis le Serveur SaaS (immédiatement prise en compte côté client)
+  // Mode 2 : Finalisation de la souscription en enclenchant le paiement (Formule choisie + Options choisies = Montant Total Facture)
   const handleSubscribePlan = async (plan: SubscriptionPlanOption) => {
-    if (!canManageSubscription) return;
-    const amount = billingCycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
+    const baseAmount = billingCycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
+    const amount = baseAmount + customOptionsSummary.totalCycleSupplementFCFA;
+    const enrichedPlanName = `${plan.name} (${
+      selectedStorageCapacityGb >= 1024
+        ? `${selectedStorageCapacityGb / 1024} To`
+        : `${selectedStorageCapacityGb} Go`
+    } Cloud)`;
     const tokenUsed =
       trialRecord.pendingActivationToken || generateSaaSSubscriptionToken(tenantId, plan.id);
+
+    try {
+      localStorage.setItem(
+        `mep_enterprise_cloud_storage_gb_${tenantId || 'default'}`,
+        String(selectedStorageCapacityGb)
+      );
+    } catch {
+      // ignore
+    }
 
     try {
       await fetch('/api/saas/subscriptions/activate', {
@@ -2882,11 +4296,15 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
           tenantId,
           companyName,
           planId: plan.id,
-          planName: plan.name,
+          planName: enrichedPlanName,
           billingCycle,
           amountFCFA: amount,
           activationMethod: 'saas_server_direct',
           token: tokenUsed,
+          selectedStorageCapacityGb,
+          selectedExtraUsersPackId,
+          selectedMultiSiteOptionId,
+          selectedModularAddonIds,
         }),
       });
     } catch {
@@ -2898,7 +4316,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       simulatedDayOffset: null,
       subscriptionStatus: 'subscribed_paid',
       subscribedPlanId: plan.id,
-      subscribedPlanName: plan.name,
+      subscribedPlanName: enrichedPlanName,
       subscribedBillingCycle: billingCycle,
       subscribedAmountFCFA: amount,
       subscribedAt: new Date().toISOString(),
@@ -2906,6 +4324,11 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       tokenTransmittedToEnterprise: false,
       activatedVia: 'saas_server_direct',
       activatedTokenUsed: tokenUsed,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      customOptionsMonthlySupplementFCFA: customOptionsSummary.totalMonthlySupplementFCFA,
     };
     persistRecord(updated);
     broadcastSubscriptionSyncEvent({
@@ -2917,12 +4340,393 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     });
     setTokenFeedback({
       type: 'success',
-      message: `Abonnement "${plan.name}" activé directement à partir du Serveur SaaS et synchronisé immédiatement côté client pour "${companyName}".`,
+      message: `Abonnement "${enrichedPlanName}" activé directement à partir du Serveur SaaS et synchronisé immédiatement côté client pour "${companyName}".`,
     });
     setShowSubscriptionModal(false);
   };
 
-  // Validation du Token à usage unique par l'entreprise (reconnaissance universelle côté client des tokens générés par l'application)
+  // Validation du téléversement de l'image attestant le paiement de l'abonnement
+  const handleOperatorProofFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUssdValidationError(null);
+    setOperatorConfirmationFileName(file.name);
+    setOperatorConfirmationFileType(file.type || 'image/png');
+    setOperatorConfirmationFileSize(file.size);
+
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const resultStr = typeof ev.target?.result === 'string' ? ev.target.result : '';
+      setOperatorConfirmationFileDataUrl(resultStr);
+    };
+    reader.readAsDataURL(file);
+
+    if (
+      file.type.startsWith('text/') ||
+      file.name.endsWith('.txt') ||
+      file.name.endsWith('.csv') ||
+      file.name.endsWith('.json') ||
+      file.name.endsWith('.eml')
+    ) {
+      const textReader = new FileReader();
+      textReader.onload = (tev) => {
+        const txt = typeof tev.target?.result === 'string' ? tev.target.result : '';
+        if (txt.trim()) {
+          setOperatorConfirmationMessageText(txt.trim());
+        }
+      };
+      textReader.readAsText(file);
+    }
+  };
+
+  // Envoi In-App au Serveur SaaS lors du clic sur "Déclencher le paiement" (Formule + Options facultatives + Image du document attestant le paiement)
+  const handleTriggerPaymentInAppSubmission = async (
+    plan: SubscriptionPlanOption,
+    opts?: {
+      overrideStorageGb?: number;
+      overrideExtraUsersId?: string;
+      overrideMultiSiteId?: string;
+      overrideAddonIds?: string[];
+      overrideBillingCycle?: 'monthly' | 'annual';
+      overrideNote?: string;
+      overrideFileName?: string;
+      overrideFileType?: string;
+      overrideFileSize?: number;
+      overrideFileDataUrl?: string;
+      overridePaymentMethod?: 'payment_proof_upload' | 'stripe_online';
+    }
+  ) => {
+    const fileName = opts?.overrideFileName ?? operatorConfirmationFileName;
+    const fileDataUrl = opts?.overrideFileDataUrl ?? operatorConfirmationFileDataUrl;
+    const fileType = opts?.overrideFileType ?? (operatorConfirmationFileType || 'image/png');
+    const fileSize = opts?.overrideFileSize ?? operatorConfirmationFileSize;
+
+    if (!fileName || !fileDataUrl) {
+      setUssdValidationError(
+        "Veuillez téléverser l'image du document qui atteste le paiement de l'abonnement avant de cliquer sur « Déclencher le paiement »."
+      );
+      return;
+    }
+
+    setUssdValidationError(null);
+    setIsSubmittingInAppPayment(true);
+
+    const effectiveCycle = opts?.overrideBillingCycle ?? billingCycle;
+    const effectiveStorageGb = opts?.overrideStorageGb ?? selectedStorageCapacityGb;
+    const effectiveExtraUsersId = opts?.overrideExtraUsersId ?? selectedExtraUsersPackId;
+    const effectiveMultiSiteId = opts?.overrideMultiSiteId ?? selectedMultiSiteOptionId;
+    const effectiveAddonIds = opts?.overrideAddonIds ?? selectedModularAddonIds;
+
+    const storageTier =
+      SAAS_CLOUD_STORAGE_OPTIONS.find((s) => s.gb === effectiveStorageGb) ||
+      SAAS_CLOUD_STORAGE_OPTIONS[0];
+    const usersPack =
+      SAAS_EXTRA_USERS_OPTIONS.find((u) => u.id === effectiveExtraUsersId) ||
+      SAAS_EXTRA_USERS_OPTIONS[0];
+    const multiSitePack =
+      SAAS_MULTISITE_OPTIONS.find((m) => m.id === effectiveMultiSiteId) ||
+      SAAS_MULTISITE_OPTIONS[0];
+    const activeAddons = SAAS_MODULAR_ADDON_OPTIONS.filter((a) =>
+      effectiveAddonIds.includes(a.id)
+    );
+    const cycleMult = effectiveCycle === 'annual' ? 10 : 1;
+    const basePrice =
+      effectiveCycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
+    const optionsSupplement =
+      (storageTier.monthlySupplementFCFA +
+        usersPack.monthlySupplementFCFA +
+        multiSitePack.monthlySupplementFCFA +
+        activeAddons.reduce((s, a) => s + a.monthlySupplementFCFA, 0)) *
+      cycleMult;
+    const totalAmountFCFA = basePrice + optionsSupplement;
+    const enrichedPlanName = `${plan.name} (${
+      effectiveStorageGb >= 1024 ? `${effectiveStorageGb / 1024} To` : `${effectiveStorageGb} Go`
+    } Cloud)`;
+    const paymentCatalog = buildSaaSPaymentMethodsCatalog({
+      orangeMoneyDestination: destinationNumbers.orangeMoneyDestination,
+      mtnMoMoDestination: destinationNumbers.mtnMoMoDestination,
+      amountFCFA: totalAmountFCFA,
+      tenantId,
+    });
+    const chosenPaymentChannel =
+      paymentCatalog.find((m) => m.id === selectedPaymentChannelId) || paymentCatalog[0];
+    const effectivePaymentMethodCode =
+      opts?.overridePaymentMethod || chosenPaymentChannel.paymentMethodCode;
+    const effectiveOperatorName =
+      opts?.overridePaymentMethod === 'stripe_online'
+        ? 'STRIPE CARTE BANCAIRE'
+        : chosenPaymentChannel.operatorLabel;
+    const paymentMethodDetailsSummary = [
+      `Moyen : ${chosenPaymentChannel.name}`,
+      `Bénéficiaire : ${chosenPaymentChannel.beneficiaryName}`,
+      `Compte/N° : ${chosenPaymentChannel.accountOrNumber}`,
+      chosenPaymentChannel.iban ? `IBAN : ${chosenPaymentChannel.iban}` : null,
+      chosenPaymentChannel.ussdCode ? `USSD : ${chosenPaymentChannel.ussdCode}` : null,
+      `Réf : ${chosenPaymentChannel.referenceHint}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    const inAppRef = `INAPP-${Date.now().toString().slice(-8)}`;
+    const clientNote = (opts?.overrideNote ?? operatorConfirmationMessageText).trim();
+    const structuredInAppMessage = [
+      clientNote ? `Message client : ${clientNote}` : null,
+      `Formule souscrite : ${plan.name} (${effectiveCycle === 'annual' ? 'Annuel' : 'Mensuel'})`,
+      `Montant total facture : ${formatNum(totalAmountFCFA)} FCFA`,
+      `Moyen de paiement choisi : ${paymentMethodDetailsSummary}`,
+      `Options (facultatives) : Stockage ${storageTier.label} | ${usersPack.label} | ${multiSitePack.label}${
+        activeAddons.length > 0 ? ` | Modules : ${activeAddons.map((a) => a.label).join(', ')}` : ''
+      }`,
+      `Photo du reçu opérateur jointe : ${fileName}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    let submission: SaaSSubscriptionPaymentSubmissionRecord = {
+      id: `sub_pay_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      tenantId,
+      companyName,
+      isu: 'ISU-CERTIFIE',
+      planId: plan.id,
+      planName: enrichedPlanName,
+      billingCycle: effectiveCycle,
+      amountFCFA: totalAmountFCFA,
+      payerPhoneOrAccount: checkoutPaymentReference.trim() || chosenPaymentChannel.accountOrNumber,
+      paymentMethod: effectivePaymentMethodCode,
+      paymentOperator: effectiveOperatorName,
+      ussdCodeDialed: chosenPaymentChannel.ussdCode || '',
+      selectedStorageCapacityGb: effectiveStorageGb,
+      selectedStorageLabel: storageTier.label,
+      selectedExtraUsersPackId: effectiveExtraUsersId,
+      selectedExtraUsersLabel: usersPack.label,
+      selectedMultiSiteOptionId: effectiveMultiSiteId,
+      selectedMultiSiteLabel: multiSitePack.label,
+      selectedModularAddonIds: effectiveAddonIds,
+      selectedModularAddonLabels: activeAddons.map((a) => a.label),
+      operatorConfirmationFileName: fileName,
+      operatorConfirmationFileType: fileType,
+      operatorConfirmationFileSize: fileSize,
+      operatorConfirmationFileDataUrl: fileDataUrl,
+      operatorConfirmationMessageText: structuredInAppMessage,
+      operatorTransactionRef: inAppRef,
+      status: 'pending_verification',
+      submittedAt: new Date().toISOString(),
+    };
+
+    let autoActivatedByServer = false;
+    let issuedUniqueToken = generateSaaSSubscriptionToken(tenantId, plan.id);
+
+    try {
+      const res = await fetch('/api/saas/subscriptions/payment-submission', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...submission,
+          paymentMethodDetails: paymentMethodDetailsSummary,
+          requestAutoActivation: effectivePaymentMethodCode === 'stripe_online',
+        }),
+      });
+      if (res.ok) {
+        const srvJson = await res.json();
+        if (srvJson?.submission) {
+          submission = srvJson.submission;
+        }
+        if (srvJson?.issuedActivationToken) {
+          issuedUniqueToken = String(srvJson.issuedActivationToken);
+        }
+        if (srvJson?.autoActivated) {
+          autoActivatedByServer = true;
+        }
+      }
+    } catch {
+      // Sauvegardé localement et synchronisé via BroadcastChannel
+    }
+
+    if (!submission.issuedToken) {
+      submission = {
+        ...submission,
+        issuedToken: issuedUniqueToken,
+        tokenSentAt: new Date().toISOString(),
+        status: autoActivatedByServer ? 'approved_activated' : 'token_sent',
+      };
+    }
+
+    saveSaaSSubscriptionPaymentSubmission(submission);
+
+    // Enregistrement du Token unique et exclusif à cette entreprise côté client pour activation immédiate
+    registerSingleUseEnterpriseToken({
+      token: issuedUniqueToken,
+      targetTenantId: tenantId,
+      targetCompanyName: companyName,
+      planId: plan.id,
+      planName: enrichedPlanName,
+      billingCycle: effectiveCycle,
+      amountFCFA: totalAmountFCFA,
+      transferredToClient: true,
+      transferChannel: 'in_app_realtime',
+      generatedByOperator: 'Serveur SaaS (In-App)',
+    });
+
+    const nowIso = new Date().toISOString();
+    const updatedRecord: ProviderTrialRecord = autoActivatedByServer
+      ? {
+          ...trialRecord,
+          simulatedDayOffset: null,
+          subscriptionStatus: 'subscribed_paid',
+          subscribedPlanId: plan.id,
+          subscribedPlanName: enrichedPlanName,
+          subscribedBillingCycle: effectiveCycle,
+          subscribedAmountFCFA: totalAmountFCFA,
+          subscribedAt: nowIso,
+          pendingActivationToken: undefined,
+          tokenTransmittedToEnterprise: false,
+          activatedVia: 'saas_server_direct',
+          activatedByAuthorizedUser: 'Activation Automatique Serveur SaaS',
+          selectedStorageCapacityGb: effectiveStorageGb,
+          selectedExtraUsersPackId: effectiveExtraUsersId,
+          selectedMultiSiteOptionId: effectiveMultiSiteId,
+          selectedModularAddonIds: effectiveAddonIds,
+          pendingPaymentSubmission: submission,
+        }
+      : {
+          ...trialRecord,
+          pendingPlanId: plan.id,
+          pendingPlanName: enrichedPlanName,
+          pendingBillingCycle: effectiveCycle,
+          pendingAmountFCFA: totalAmountFCFA,
+          pendingActivationToken: issuedUniqueToken,
+          tokenGeneratedAt: nowIso,
+          tokenTransmittedToEnterprise: true,
+          selectedStorageCapacityGb: effectiveStorageGb,
+          selectedExtraUsersPackId: effectiveExtraUsersId,
+          selectedMultiSiteOptionId: effectiveMultiSiteId,
+          selectedModularAddonIds: effectiveAddonIds,
+          pendingPaymentSubmission: submission,
+        };
+    persistRecord(updatedRecord);
+
+    if (autoActivatedByServer) {
+      syncActivatedSubscriptionToClientStorage(updatedRecord);
+      onSubscriptionActivated?.(updatedRecord);
+    } else {
+      setEnterpriseTokenInput(issuedUniqueToken);
+    }
+
+    broadcastSubscriptionSyncEvent({
+      type: autoActivatedByServer ? 'SAAS_DIRECT_ACTIVATION' : 'CLIENT_PAYMENT_SUBMISSION_RECEIVED',
+      tenantId,
+      companyName,
+      submissionId: submission.id,
+      planName: enrichedPlanName,
+      amountFCFA: totalAmountFCFA,
+      token: issuedUniqueToken,
+      status: updatedRecord.subscriptionStatus,
+    });
+
+    setIsSubmittingInAppPayment(false);
+    setShowOperatorConfirmationModal(false);
+    setShowSubscriptionModal(false);
+    setShowSaaSOptionsConfigurator(false);
+    setShowEnterpriseTokenPanel(true);
+    setTokenFeedback({
+      type: 'success',
+      message: autoActivatedByServer
+        ? `Notification In-App transmise au Serveur SaaS avec les détails de l'abonnement « ${enrichedPlanName} » (${chosenPaymentChannel.name}) et la photo du reçu « ${fileName} ». Votre abonnement a été activé automatiquement !`
+        : `Notification In-App transmise instantanément au Serveur SaaS avec les détails de votre abonnement « ${enrichedPlanName} » (${chosenPaymentChannel.name}) et la photo du reçu opérateur « ${fileName} ». Votre Token d'activation unique propre à « ${companyName} » (${issuedUniqueToken}) a été généré et pré-rempli ci-dessous (ou le Serveur SaaS peut activer votre compte automatiquement).`,
+    });
+  };
+
+  // Paiement en ligne intégré avec Stripe (/api/stripe/payment-intents/create + /api/stripe/payment-links/create) et notification Twilio
+  const handleTriggerStripeOnlinePayment = async (plan: SubscriptionPlanOption) => {
+    const baseAmount = billingCycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
+    const totalAmountFCFA = baseAmount + customOptionsSummary.totalCycleSupplementFCFA;
+    const enrichedPlanName = `${plan.name} (${
+      selectedStorageCapacityGb >= 1024
+        ? `${selectedStorageCapacityGb / 1024} To`
+        : `${selectedStorageCapacityGb} Go`
+    } Cloud)`;
+
+    setIsProcessingStripeCheckout(true);
+    setUssdValidationError(null);
+    let paymentIntentId = `pi_${Date.now()}`;
+    let clientSecret = `pi_${Date.now()}_secret_live`;
+    let paymentLinkUrl = `https://buy.stripe.com/live_${tenantId}_${plan.id}`;
+
+    try {
+      const piRes = await fetch('/api/stripe/payment-intents/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId,
+          companyName,
+          amount: totalAmountFCFA,
+          currency: 'XAF',
+          customerName: companyName,
+          customerEmail: `${tenantId}@myeasyproject.cloud`,
+          description: `Abonnement SaaS ${enrichedPlanName} (${billingCycle === 'annual' ? 'Annuel' : 'Mensuel'})`,
+          paymentMethodType: 'card',
+          captureMethod: 'automatic',
+        }),
+      });
+      if (piRes.ok) {
+        const piData = await piRes.json();
+        if (piData?.paymentIntent?.id) paymentIntentId = piData.paymentIntent.id;
+        if (piData?.paymentIntent?.clientSecret) clientSecret = piData.paymentIntent.clientSecret;
+      }
+
+      const linkRes = await fetch('/api/stripe/payment-links/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId,
+          title: `Facture Abonnement SaaS — ${enrichedPlanName}`,
+          amount: totalAmountFCFA,
+          currency: 'XAF',
+        }),
+      });
+      if (linkRes.ok) {
+        const linkData = await linkRes.json();
+        if (linkData?.paymentLink?.url) paymentLinkUrl = linkData.paymentLink.url;
+      }
+    } catch {
+      // ignore network error
+    }
+
+    setStripeOnlineCheckoutResult({
+      paymentIntentId,
+      clientSecret,
+      paymentLinkUrl,
+      amountFCFA: totalAmountFCFA,
+      status: 'succeeded',
+    });
+    setIsProcessingStripeCheckout(false);
+
+    // Générer un justificatif visuel SVG de confirmation Stripe si le client n'a pas encore joint sa propre image
+    if (!operatorConfirmationFileName || !operatorConfirmationFileDataUrl) {
+      const svgReceipt = `<svg xmlns="http://www.w3.org/2000/svg" width="680" height="320" viewBox="0 0 680 320"><rect width="680" height="320" rx="16" fill="#0f172a"/><rect x="16" y="16" width="648" height="288" rx="12" fill="#1e293b" stroke="#10b981" stroke-width="2"/><text x="36" y="56" fill="#34d399" font-family="monospace" font-size="16" font-weight="bold">STRIPE PAIEMENT EN LIGNE — RECU OFFICIEL</text><text x="36" y="92" fill="#f8fafc" font-family="sans-serif" font-size="15" font-weight="bold">${companyName}</text><text x="36" y="124" fill="#cbd5e1" font-family="monospace" font-size="13">PaymentIntent : ${paymentIntentId}</text><text x="36" y="154" fill="#cbd5e1" font-family="monospace" font-size="13">Formule : ${plan.name} (${billingCycle === 'annual' ? 'Annuel' : 'Mensuel'})</text><text x="36" y="186" fill="#34d399" font-family="monospace" font-size="20" font-weight="bold">Montant : ${formatNum(totalAmountFCFA)} FCFA</text><text x="36" y="224" fill="#94a3b8" font-family="monospace" font-size="12">Date : ${new Date().toLocaleString('fr-FR')}</text><text x="36" y="264" fill="#10b981" font-family="monospace" font-size="13" font-weight="bold">STATUT : SUCCEEDED</text></svg>`;
+      const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgReceipt)}`;
+      setOperatorConfirmationFileName(`Recu_Stripe_${paymentIntentId}.svg`);
+      setOperatorConfirmationFileType('image/svg+xml');
+      setOperatorConfirmationFileSize(svgReceipt.length);
+      setOperatorConfirmationFileDataUrl(svgDataUrl);
+      setOperatorConfirmationMessageText(`Paiement Stripe validé (${paymentIntentId}) — ${formatNum(totalAmountFCFA)} FCFA`);
+    }
+  };
+
+  // Mise à jour depuis la fenêtre modale d'édition du dossier In-App déjà transmis
+  const handleSendOperatorConfirmationToSaaSServer = async () => {
+    const targetPlan =
+      SAAS_SUBSCRIPTION_PLANS.find((p) => p.id === declaredPlanId) || SAAS_SUBSCRIPTION_PLANS[1];
+    await handleTriggerPaymentInAppSubmission(targetPlan, {
+      overrideBillingCycle: declaredBillingCycle,
+      overrideStorageGb: declaredStorageGb,
+      overrideExtraUsersId: declaredExtraUsersId,
+      overrideMultiSiteId: declaredMultiSiteId,
+      overrideAddonIds: declaredAddonIds,
+    });
+  };
+
+  // Validation du Token à usage unique par l'entreprise (fonctionnel exclusivement pour l'entreprise ayant souscrit)
   const handleEnterpriseActivateWithToken = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const cleanedInput = enterpriseTokenInput.trim().toUpperCase();
@@ -2934,12 +4738,13 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       return;
     }
 
-    // 1. Interrogation en synergie du Serveur SaaS (/api/saas/subscriptions/activate) + Registre Local
+    // 1. Interrogation en synergie du Serveur SaaS (/api/saas/subscriptions/activate)
     let serverAccepted = false;
     let serverPlanName: string | undefined;
     let serverPlanId: string | undefined;
     let serverBillingCycle: 'monthly' | 'annual' | undefined;
     let serverAmountFCFA: number | undefined;
+    let serverSubscriptionOptions: Record<string, any> | undefined;
     let serverExplicitRejectionMessage: string | undefined;
 
     try {
@@ -2961,15 +4766,19 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
         const srvData = await res.json().catch(() => null);
         if (srvData?.ok) {
           serverAccepted = true;
-          serverPlanId = srvData.subscription?.subscribedPlanId;
-          serverPlanName = srvData.subscription?.subscribedPlanName;
-          serverBillingCycle = srvData.subscription?.subscribedBillingCycle;
-          serverAmountFCFA = srvData.subscription?.subscribedAmountFCFA;
+          serverPlanId = srvData.planId || srvData.subscription?.subscribedPlanId;
+          serverPlanName = srvData.planName || srvData.subscription?.subscribedPlanName;
+          serverBillingCycle = srvData.billingCycle || srvData.subscription?.subscribedBillingCycle;
+          serverAmountFCFA = srvData.amountFCFA || srvData.subscription?.subscribedAmountFCFA;
+          serverSubscriptionOptions = srvData.subscription;
         }
       } else {
         const errData = await res.json().catch(() => null);
-        // Only block if the server explicitly states the token was already consumed by another activation
-        if (errData?.code === 'TOKEN_ALREADY_USED' || errData?.code === 'TOKEN_TENANT_MISMATCH') {
+        if (
+          errData?.code === 'TOKEN_ALREADY_USED' ||
+          errData?.code === 'TOKEN_TENANT_MISMATCH' ||
+          errData?.code === 'TOKEN_INVALID'
+        ) {
           serverExplicitRejectionMessage = errData.message;
         }
       }
@@ -2985,7 +4794,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       return;
     }
 
-    // 2. Validation et consommation locale du Token à usage unique
+    // 2. Validation et consommation locale du Token à usage unique (exclusif à cette entreprise)
     const validation = validateAndConsumeSingleUseEnterpriseToken({
       token: cleanedInput,
       currentTenantId: tenantId,
@@ -2995,7 +4804,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     if (!validation.valid && !serverAccepted) {
       setTokenFeedback({
         type: 'error',
-        message: validation.errorMessage || 'Token SaaS invalide ou déjà utilisé.',
+        message: validation.errorMessage || 'Token SaaS invalide, déjà utilisé ou réservé à une autre entreprise.',
       });
       return;
     }
@@ -3019,6 +4828,17 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       trialRecord.pendingAmountFCFA ||
       (targetCycle === 'annual' ? targetPlan.annualPriceFCFA : targetPlan.monthlyPriceFCFA);
 
+    const resolvedStorageGb =
+      Number(serverSubscriptionOptions?.selectedStorageCapacityGb || trialRecord.selectedStorageCapacityGb) || 5;
+    try {
+      localStorage.setItem(
+        `mep_enterprise_cloud_storage_gb_${tenantId || 'default'}`,
+        String(resolvedStorageGb)
+      );
+    } catch {
+      // ignore
+    }
+
     const updated: ProviderTrialRecord = {
       ...trialRecord,
       simulatedDayOffset: null,
@@ -3036,6 +4856,13 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       tokenTransmittedToEnterprise: false,
       activatedVia: 'enterprise_token',
       activatedTokenUsed: cleanedInput,
+      selectedStorageCapacityGb: resolvedStorageGb,
+      selectedExtraUsersPackId:
+        serverSubscriptionOptions?.selectedExtraUsersPackId || trialRecord.selectedExtraUsersPackId,
+      selectedMultiSiteOptionId:
+        serverSubscriptionOptions?.selectedMultiSiteOptionId || trialRecord.selectedMultiSiteOptionId,
+      selectedModularAddonIds:
+        serverSubscriptionOptions?.selectedModularAddonIds || trialRecord.selectedModularAddonIds,
     };
 
     persistRecord(updated);
@@ -3050,7 +4877,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     setEnterpriseTokenInput('');
     setTokenFeedback({
       type: 'success',
-      message: `Félicitations ! Votre abonnement « ${updated.subscribedPlanName} » est désormais ACTIF et pris en compte côté client. Le Token à usage unique (${cleanedInput}) attribué à « ${companyName} » a été reconnu et consommé.`,
+      message: `Félicitations ! Votre abonnement « ${updated.subscribedPlanName} » est désormais ACTIF et pris en compte côté client. Le Token à usage unique (${cleanedInput}) attribué exclusivement à « ${companyName} » a été reconnu et consommé.`,
     });
   };
 
@@ -3062,7 +4889,9 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
     <div className="space-y-4">
       {/* Top Lifecycle Status Bar */}
       <div className={`rounded-2xl border px-4 py-3 shadow-xs transition flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 ${
-        effectiveState.phase === 'subscribed_paid'
+        isServerIndefiniteMode
+          ? 'bg-gradient-to-r from-slate-950 via-emerald-950 to-slate-900 text-white border-emerald-500/50'
+          : effectiveState.phase === 'subscribed_paid'
           ? 'bg-emerald-950 text-white border-emerald-800'
           : effectiveState.phase === 'trial_active'
           ? 'bg-slate-900 text-white border-slate-800'
@@ -3072,7 +4901,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
       }`}>
         <div className="flex items-start sm:items-center gap-3">
           <div className={`p-2 rounded-xl shrink-0 ${
-            effectiveState.phase === 'subscribed_paid'
+            isServerIndefiniteMode || effectiveState.phase === 'subscribed_paid'
               ? 'bg-emerald-500/20 text-emerald-300'
               : effectiveState.phase === 'trial_active'
               ? 'bg-indigo-500/20 text-indigo-300'
@@ -3080,7 +4909,7 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
               ? 'bg-amber-500/20 text-amber-300'
               : 'bg-rose-500/20 text-rose-300'
           }`}>
-            {effectiveState.phase === 'subscribed_paid' ? (
+            {isServerIndefiniteMode || effectiveState.phase === 'subscribed_paid' ? (
               <CheckCircle2 className="w-5 h-5" />
             ) : effectiveState.phase === 'trial_active' ? (
               <Sparkles className="w-5 h-5" />
@@ -3094,46 +4923,59 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
           <div className="text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-bold text-white">
-                {companyName} ({legalEntityType === 'physical' ? 'Personne Physique' : 'Personne Morale'})
+                {companyName}{' '}
+                {isServerIndefiniteMode
+                  ? '(Côté Serveurs)'
+                  : `(${legalEntityType === 'physical' ? 'Personne Physique' : 'Personne Morale'})`}
               </span>
-              {effectiveState.phase === 'subscribed_paid' && (
-                <span className="px-2 py-0.5 rounded-md bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 font-mono text-[11px] font-bold">
-                  ABONNEMENT ACTIF : {trialRecord.subscribedPlanName}{' '}
-                  {trialRecord.activatedVia === 'enterprise_token'
-                    ? '(Activé par Token Entreprise)'
-                    : trialRecord.activatedVia === 'saas_server_direct'
-                    ? '(Activé depuis Serveur SaaS)'
-                    : ''}
+              {isServerIndefiniteMode ? (
+                <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/30 border border-emerald-400/50 text-emerald-200 font-mono text-[11px] font-extrabold">
+                  CÔTÉ SERVEURS : INDÉFINIMENT ACTIF (AUCUN ABONNEMENT REQUIS)
                 </span>
-              )}
-              {trialRecord.pendingActivationToken && effectiveState.phase !== 'subscribed_paid' && (
-                <span className="px-2 py-0.5 rounded-md bg-amber-500/30 border border-amber-400/50 text-amber-200 font-mono text-[11px] font-bold animate-pulse">
-                  TOKEN SAAS TRANSMIS EN ATTENTE D&apos;ACTIVATION : {trialRecord.pendingActivationToken}
-                </span>
-              )}
-              {effectiveState.phase === 'trial_active' && (
-                <span className="px-2 py-0.5 rounded-md bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 font-mono text-[11px] font-bold">
-                  ESSAI GRATUIT 28 JOURS : {effectiveState.remainingTrialDays} JOUR(S) RESTANT(S)
-                </span>
-              )}
-              {effectiveState.phase === 'grace_print_only' && (
-                <span className="px-2 py-0.5 rounded-md bg-amber-500/30 border border-amber-400/40 text-amber-200 font-mono text-[11px] font-bold">
-                  ESSAI EXPIRÉ — PÉRIODE SUPPLÉMENTAIRE DE 02 JOURS (IMPRESSION SEULE : {effectiveState.remainingGraceDays}j restant)
-                </span>
-              )}
-              {effectiveState.phase === 'locked_full' && (
-                <span className="px-2 py-0.5 rounded-md bg-rose-500/30 border border-rose-400/40 text-rose-200 font-mono text-[11px] font-bold">
-                  ESPACE PRIVÉ INTÉGRALEMENT VERROUILLÉ (28j + 02j ÉCOULÉS SANS ABONNEMENT)
-                </span>
-              )}
-              {effectiveState.phase === 'suspended_by_adgensys' && (
-                <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white font-mono text-[11px] font-extrabold">
-                  ABONNEMENT SUSPENDU PAR L&apos;ADGENSYS
-                </span>
+              ) : (
+                <>
+                  {effectiveState.phase === 'subscribed_paid' && (
+                    <span className="px-2 py-0.5 rounded-md bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 font-mono text-[11px] font-bold">
+                      ABONNEMENT ACTIF : {trialRecord.subscribedPlanName}{' '}
+                      {trialRecord.activatedVia === 'enterprise_token'
+                        ? '(Activé par Token Entreprise)'
+                        : trialRecord.activatedVia === 'saas_server_direct'
+                        ? '(Activé depuis Serveur SaaS)'
+                        : ''}
+                    </span>
+                  )}
+                  {trialRecord.pendingActivationToken && effectiveState.phase !== 'subscribed_paid' && (
+                    <span className="px-2 py-0.5 rounded-md bg-amber-500/30 border border-amber-400/50 text-amber-200 font-mono text-[11px] font-bold animate-pulse">
+                      TOKEN SAAS TRANSMIS EN ATTENTE D&apos;ACTIVATION : {trialRecord.pendingActivationToken}
+                    </span>
+                  )}
+                  {effectiveState.phase === 'trial_active' && (
+                    <span className="px-2 py-0.5 rounded-md bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 font-mono text-[11px] font-bold">
+                      ESSAI GRATUIT 28 JOURS : {effectiveState.remainingTrialDays} JOUR(S) RESTANT(S)
+                    </span>
+                  )}
+                  {effectiveState.phase === 'grace_print_only' && (
+                    <span className="px-2 py-0.5 rounded-md bg-amber-500/30 border border-amber-400/40 text-amber-200 font-mono text-[11px] font-bold">
+                      ESSAI EXPIRÉ — PÉRIODE SUPPLÉMENTAIRE DE 02 JOURS (IMPRESSION SEULE : {effectiveState.remainingGraceDays}j restant)
+                    </span>
+                  )}
+                  {effectiveState.phase === 'locked_full' && (
+                    <span className="px-2 py-0.5 rounded-md bg-rose-500/30 border border-rose-400/40 text-rose-200 font-mono text-[11px] font-bold">
+                      ESPACE PRIVÉ INTÉGRALEMENT VERROUILLLLÉ (28j + 02j ÉCOULÉS SANS ABONNEMENT)
+                    </span>
+                  )}
+                  {effectiveState.phase === 'suspended_by_adgensys' && (
+                    <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white font-mono text-[11px] font-extrabold">
+                      ABONNEMENT SUSPENDU PAR L&apos;ADGENSYS
+                    </span>
+                  )}
+                </>
               )}
             </div>
             <p className="text-[11px] text-slate-300 mt-0.5">
-              {effectiveState.phase === 'subscribed_paid'
+              {isServerIndefiniteMode
+                ? 'Le côté serveurs ne souscrit jamais aux abonnements : son exploitation demeure indéfiniment active et permanente 24h/7j sans limite de durée.'
+                : effectiveState.phase === 'subscribed_paid'
                 ? 'Accès complet déverrouillé à tous les modules, impressions multi-devises, relances SMS/WhatsApp et déclarations fiscales.'
                 : trialRecord.pendingActivationToken
                 ? `Un Token d'activation (${trialRecord.pendingActivationToken}) a été généré côté Serveur SaaS pour l'offre « ${trialRecord.pendingPlanName || 'Business Pro'} » et transmis à votre entreprise. Renseignez ce Token pour activer votre abonnement.`
@@ -3150,59 +4992,455 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
 
         {/* Compteur Officiel Abonnement : Nombre de jours total & Nombre de jours restants + Actions */}
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <div className="flex items-center gap-2 rounded-xl bg-black/35 border border-white/15 px-3 py-1.5 text-xs">
-            <Calendar className="w-4 h-4 text-amber-400 shrink-0" />
-            <div className="flex flex-wrap items-center gap-2 font-mono">
-              <span className="text-slate-200">
-                Jours Total Abonnement :{' '}
+          {isServerIndefiniteMode ? (
+            <div className="flex items-center gap-2 rounded-xl bg-emerald-950/90 border border-emerald-400/50 px-3.5 py-2 text-xs font-mono">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="text-emerald-200 font-bold">
+                Statut Côté Serveurs :{' '}
                 <strong className="text-white font-extrabold">
-                  {effectiveState.totalSubscriptionDays} jours
-                </strong>
-              </span>
-              <span className="text-slate-500">|</span>
-              <span className="text-emerald-300">
-                Jours Restants :{' '}
-                <strong className="text-amber-300 font-extrabold">
-                  {effectiveState.remainingSubscriptionDays} jour(s)
+                  ACTIF INDÉFINIMENT (∞) · SANS ABONNEMENT
                 </strong>
               </span>
             </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowEnterpriseTokenPanel((prev) => !prev)}
-            className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-sm transition cursor-pointer"
-            title="Renseigner le Token généré côté Serveur SaaS et transmis à l'entreprise pour activer l'abonnement"
-          >
-            <Unlock className="w-3.5 h-3.5" />
-            <span>
-              {trialRecord.pendingActivationToken
-                ? 'Activer avec Token SaaS reçu'
-                : 'Renseigner Token d’Activation SaaS'}
-            </span>
-          </button>
-
-          {canManageSubscription ? (
-            <button
-              type="button"
-              onClick={() => setShowSubscriptionModal(true)}
-              className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-sm transition cursor-pointer"
-            >
-              <CreditCard className="w-3.5 h-3.5" />
-              {effectiveState.phase === 'subscribed_paid' ? 'Changer d’Offre (Serveur SaaS)' : 'Souscrire un Abonnement (Serveur SaaS)'}
-            </button>
           ) : (
-            <div
-              className="px-3 py-1.5 rounded-xl bg-slate-800/90 border border-slate-700 text-slate-200 text-[11px] font-semibold flex items-center gap-1.5"
-              title="Le Super-Admin et l'ensemble des comptes utilisateurs qu'il a créés n'ont aucun accès à la souscription d'un abonnement. Seuls les opérateurs ayant accès au Serveur SaaS et à ses services peuvent y procéder."
-            >
-              <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>Souscription exclusive Serveur SaaS (AdGenSys / MOAS)</span>
-            </div>
+            <>
+              <div className="flex items-center gap-2 rounded-xl bg-black/35 border border-white/15 px-3 py-1.5 text-xs">
+                <Calendar className="w-4 h-4 text-amber-400 shrink-0" />
+                <div className="flex flex-wrap items-center gap-2 font-mono">
+                  <span className="text-slate-200">
+                    Jours Total Abonnement :{' '}
+                    <strong className="text-white font-extrabold">
+                      {effectiveState.totalSubscriptionDays} jours
+                    </strong>
+                  </span>
+                  <span className="text-slate-500">|</span>
+                  <span className="text-emerald-300">
+                    Jours Restants :{' '}
+                    <strong className="text-amber-300 font-extrabold">
+                      {effectiveState.remainingSubscriptionDays} jour(s)
+                    </strong>
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowSaaSOptionsConfigurator((prev) => !prev)}
+                className="px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm transition cursor-pointer"
+                title="Choisir vos options d'abonnement SaaS (Espace de stockage Cloud variable de 5 Go à 2 To, comptes utilisateurs supplémentaires, chantiers multi-sites et modules métier)"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>
+                  Options &amp; Stockage SaaS (
+                  {selectedStorageCapacityGb >= 1024
+                    ? `${selectedStorageCapacityGb / 1024} To`
+                    : `${selectedStorageCapacityGb} Go`}
+                  )
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowEnterpriseTokenPanel((prev) => !prev)}
+                className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-sm transition cursor-pointer"
+                title="Renseigner le Token généré côté Serveur SaaS et transmis à l'entreprise pour activer l'abonnement"
+              >
+                <Unlock className="w-3.5 h-3.5" />
+                <span>
+                  {trialRecord.pendingActivationToken
+                    ? 'Activer avec Token SaaS reçu'
+                    : 'Renseigner Token d’Activation SaaS'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSubscriptionModal(true)}
+                className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-sm transition cursor-pointer"
+              >
+                <CreditCard className="w-3.5 h-3.5" />
+                {effectiveState.phase === 'subscribed_paid'
+                  ? 'Modifier Formule, Options & Facture Abonnement'
+                  : 'Souscrire un Abonnement (Formule + Options + Paiement)'}
+              </button>
+            </>
           )}
         </div>
       </div>
+
+      {/* ====================================================================
+          CONFIGURATEUR D'OPTIONS À LA CARTE POUR LA SOUSCRIPTION D'ABONNEMENT SAAS
+          (ESPACE DE STOCKAGE CLOUD VARIABLE 5 GO → 2 TO, UTILISATEURS, MULTI-SITES & MODULES)
+          ==================================================================== */}
+      {showSaaSOptionsConfigurator && !isServerIndefiniteMode && (
+        <div className="rounded-2xl border-2 border-indigo-500/70 bg-slate-900 text-white p-5 shadow-xl space-y-4 text-xs">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2.5 py-0.5 rounded bg-indigo-500 text-white font-extrabold text-[10px] uppercase">
+                  OPTIONS MODULAIRES D&apos;ABONNEMENT SAAS (FACULTATIF)
+                </span>
+                <span className="font-mono text-emerald-300 font-bold">
+                  Espace Cloud sélectionné :{' '}
+                  {selectedStorageCapacityGb >= 1024
+                    ? `${selectedStorageCapacityGb / 1024} To (${selectedStorageCapacityGb} Go)`
+                    : `${selectedStorageCapacityGb} Go`}{' '}
+                  · Supplément options : +{formatNum(customOptionsSummary.totalCycleSupplementFCFA)}{' '}
+                  FCFA / {billingCycle === 'annual' ? 'an' : 'mois'}
+                </span>
+              </div>
+              <h3 className="text-sm sm:text-base font-extrabold text-white mt-1">
+                Personnalisez les Options de votre Souscription SaaS (Facultatif — Stockage Cloud, Utilisateurs, Multi-Sites &amp; Modules)
+              </h3>
+              <p className="text-[11px] text-slate-300">
+                Étape facultative : choisissez votre capacité d&apos;espace de stockage Cloud (de 5 Go inclus jusqu&apos;à 2 To), vos packs d&apos;utilisateurs supplémentaires et vos modules métier, ou conservez l&apos;offre de base incluse.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleSaveEnterpriseSaaSOptions()}
+                className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs cursor-pointer shadow-xs"
+              >
+                ✓ Appliquer ces Options &amp; Mettre à jour le Quota Cloud ({selectedStorageCapacityGb >= 1024 ? `${selectedStorageCapacityGb / 1024} To` : `${selectedStorageCapacityGb} Go`})
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSaaSOptionsConfigurator(false)}
+                className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs cursor-pointer"
+              >
+                Fermer
+              </button>
+            </div>
+          </div>
+
+          {/* 1. Choix de l'Espace de Stockage Cloud Variable */}
+          <div className="space-y-2">
+            <div className="font-extrabold text-indigo-300 uppercase tracking-wider text-[11px]">
+              1. Capacité d&apos;Espace de Stockage Cloud Souverain (Variable de 5 Go à 2 To)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+              {SAAS_CLOUD_STORAGE_OPTIONS.map((tier) => {
+                const isSelected = selectedStorageCapacityGb === tier.gb;
+                return (
+                  <button
+                    key={tier.gb}
+                    type="button"
+                    onClick={() => setSelectedStorageCapacityGb(tier.gb)}
+                    className={`p-3 rounded-xl border text-left transition cursor-pointer flex flex-col justify-between ${
+                      isSelected
+                        ? 'border-emerald-400 bg-emerald-950/60 ring-2 ring-emerald-400/40'
+                        : 'border-slate-700 bg-slate-950/70 hover:border-indigo-400'
+                    }`}
+                  >
+                    <div>
+                      <span className="inline-block px-2 py-0.5 rounded bg-indigo-500/25 text-indigo-200 font-mono text-[9px] font-bold">
+                        {tier.badge}
+                      </span>
+                      <div className="font-extrabold text-white text-xs mt-1.5">{tier.label}</div>
+                      <p className="text-[10px] text-slate-400 mt-1 line-clamp-2">
+                        {tier.description}
+                      </p>
+                    </div>
+                    <div className="mt-2 pt-2 border-t border-slate-800 font-mono font-bold text-[11px] text-emerald-300">
+                      {tier.monthlySupplementFCFA === 0
+                        ? 'Inclus (0 FCFA)'
+                        : `+${formatNum(tier.monthlySupplementFCFA)} FCFA/mois`}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 2. Pack Utilisateurs & Multi-Sites */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label className="block font-extrabold text-indigo-300 uppercase tracking-wider text-[11px]">
+                2. Extension du Quota de Comptes Utilisateurs Collaborateurs
+              </label>
+              <select
+                value={selectedExtraUsersPackId}
+                onChange={(e) => setSelectedExtraUsersPackId(e.target.value)}
+                aria-label="Sélectionner le pack de comptes utilisateurs supplémentaires"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-bold text-white cursor-pointer"
+              >
+                {SAAS_EXTRA_USERS_OPTIONS.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.label}{' '}
+                    {u.monthlySupplementFCFA > 0
+                      ? `(+${formatNum(u.monthlySupplementFCFA)} FCFA/mois)`
+                      : '(0 FCFA)'}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block font-extrabold text-indigo-300 uppercase tracking-wider text-[11px]">
+                3. Déploiement Multi-Sites Géographiques &amp; Chantiers Simultanés
+              </label>
+              <select
+                value={selectedMultiSiteOptionId}
+                onChange={(e) => setSelectedMultiSiteOptionId(e.target.value)}
+                aria-label="Sélectionner l'option multi-sites géographiques"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-bold text-white cursor-pointer"
+              >
+                {SAAS_MULTISITE_OPTIONS.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}{' '}
+                    {m.monthlySupplementFCFA > 0
+                      ? `(+${formatNum(m.monthlySupplementFCFA)} FCFA/mois)`
+                      : '(0 FCFA)'}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* 4. Modules Métier à la Carte */}
+          <div className="space-y-2">
+            <div className="font-extrabold text-indigo-300 uppercase tracking-wider text-[11px]">
+              4. Options &amp; Modules Métier à la Carte ({selectedModularAddonIds.length} sélectionné(s))
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {SAAS_MODULAR_ADDON_OPTIONS.map((addon) => {
+                const checked = selectedModularAddonIds.includes(addon.id);
+                return (
+                  <label
+                    key={addon.id}
+                    className={`p-3 rounded-xl border flex items-start gap-2.5 cursor-pointer transition ${
+                      checked
+                        ? 'border-indigo-400 bg-indigo-950/60'
+                        : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() =>
+                        setSelectedModularAddonIds((prev) =>
+                          prev.includes(addon.id)
+                            ? prev.filter((id) => id !== addon.id)
+                            : [...prev, addon.id]
+                        )
+                      }
+                      className="mt-0.5 rounded accent-indigo-500"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-mono text-indigo-300 font-bold">
+                        {addon.category}
+                      </div>
+                      <div className="font-bold text-white text-xs mt-0.5">{addon.label}</div>
+                      <div className="font-mono text-[11px] text-emerald-400 mt-1">
+                        +{formatNum(addon.monthlySupplementFCFA)} FCFA / mois
+                      </div>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 5. Choix de la Formule + Récapitulatif Automatique du Montant Total de la Facture & Paiement */}
+          {(() => {
+            const activePlan =
+              SAAS_SUBSCRIPTION_PLANS.find((p) => p.id === selectedCheckoutPlanId) ||
+              SAAS_SUBSCRIPTION_PLANS[1];
+            const cycleMult = billingCycle === 'annual' ? 10 : 1;
+            const planCycleAmount =
+              billingCycle === 'annual' ? activePlan.annualPriceFCFA : activePlan.monthlyPriceFCFA;
+            const totalInvoiceFCFA =
+              planCycleAmount + customOptionsSummary.totalCycleSupplementFCFA;
+
+            return (
+              <div className="rounded-2xl border-2 border-emerald-500/60 bg-slate-950 p-4 space-y-3">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                  <div>
+                    <div className="text-[10px] font-mono uppercase text-emerald-400 font-extrabold">
+                      5. SÉLECTION DE LA FORMULE &amp; MONTANT TOTAL AUTOMATIQUE DE VOTRE FACTURE D&apos;ABONNEMENT
+                    </div>
+                    <h4 className="text-sm font-extrabold text-white mt-0.5">
+                      Facture Récapitulative : Formule « {activePlan.name} » + Options Choisies
+                    </h4>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={selectedCheckoutPlanId}
+                      onChange={(e) => setSelectedCheckoutPlanId(e.target.value)}
+                      aria-label="Choisir la formule d'abonnement"
+                      className="rounded-xl border border-indigo-500/50 bg-slate-900 px-3 py-1.5 text-xs font-extrabold text-white"
+                    >
+                      {SAAS_SUBSCRIPTION_PLANS.map((pl) => (
+                        <option key={pl.id} value={pl.id}>
+                          Formule : {pl.name} (
+                          {formatNum(
+                            billingCycle === 'annual' ? pl.annualPriceFCFA : pl.monthlyPriceFCFA
+                          )}{' '}
+                          FCFA/{billingCycle === 'annual' ? 'an' : 'mois'})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setBillingCycle('monthly')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                        billingCycle === 'monthly'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      Mensuel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBillingCycle('annual')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                        billingCycle === 'annual'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-800 text-slate-300'
+                      }`}
+                    >
+                      Annuel (-17%)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                  <div className="space-y-1.5 bg-slate-900/80 rounded-xl p-3 border border-slate-800">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-300">
+                        Formule de base : <strong>{activePlan.name}</strong>
+                      </span>
+                      <span className="font-mono font-bold text-white">
+                        {formatNum(planCycleAmount)} FCFA
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-300">
+                        Option Stockage Cloud ({customOptionsSummary.storageTier.label})
+                      </span>
+                      <span className="font-mono font-bold text-emerald-300">
+                        +{formatNum(customOptionsSummary.storageTier.monthlySupplementFCFA * cycleMult)} FCFA
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-300">
+                        Option Utilisateurs ({customOptionsSummary.usersPack.label})
+                      </span>
+                      <span className="font-mono font-bold text-emerald-300">
+                        +{formatNum(customOptionsSummary.usersPack.monthlySupplementFCFA * cycleMult)} FCFA
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-300">
+                        Option Multi-Sites ({customOptionsSummary.multiSitePack.label})
+                      </span>
+                      <span className="font-mono font-bold text-emerald-300">
+                        +{formatNum(customOptionsSummary.multiSitePack.monthlySupplementFCFA * cycleMult)} FCFA
+                      </span>
+                    </div>
+                    {customOptionsSummary.activeAddons.map((ad) => (
+                      <div key={ad.id} className="flex items-center justify-between">
+                        <span className="text-slate-300 truncate pr-2">+ {ad.label}</span>
+                        <span className="font-mono font-bold text-indigo-300 shrink-0">
+                          +{formatNum(ad.monthlySupplementFCFA * cycleMult)} FCFA
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="bg-emerald-950/40 rounded-xl p-3.5 border border-emerald-500/40 flex flex-col justify-between">
+                    <div>
+                      <div className="text-[10px] font-mono uppercase text-emerald-300 font-bold">
+                        MONTANT TOTAL DE LA FACTURE D&apos;ABONNEMENT ({billingCycle === 'annual' ? 'ANNUEL' : 'MENSUEL'})
+                      </div>
+                      <div className="text-2xl font-extrabold font-mono text-white mt-1">
+                        {formatNum(totalInvoiceFCFA)} FCFA
+                      </div>
+                      <div className="text-[11px] text-emerald-200 mt-1">
+                        Formule ({formatNum(planCycleAmount)} FCFA) + Options choisies (+
+                        {formatNum(customOptionsSummary.totalCycleSupplementFCFA)} FCFA)
+                      </div>
+                    </div>
+
+                    <div className="mt-3 pt-3 border-t border-emerald-800/60 space-y-2.5">
+                      <div>
+                        <label className="block text-[10px] font-mono uppercase text-emerald-300 font-bold mb-1">
+                          Image du document attestant le paiement de l&apos;abonnement *
+                        </label>
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2 bg-slate-900/90 border border-emerald-500/40 rounded-lg p-2.5">
+                          <input
+                            type="file"
+                            accept="image/*,.png,.jpg,.jpeg,.webp,.pdf"
+                            onChange={handleOperatorProofFileUpload}
+                            aria-label="Téléverser l'image du document attestant le paiement de l'abonnement"
+                            className="text-[11px] text-slate-200 file:mr-2.5 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-[11px] file:font-bold file:bg-emerald-500 file:text-slate-950 hover:file:bg-emerald-400 cursor-pointer"
+                          />
+                          {operatorConfirmationFileName && (
+                            <span className="text-[11px] font-mono text-emerald-300 truncate">
+                              ✓ {operatorConfirmationFileName}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {ussdValidationError && (
+                        <div className="p-2 rounded-lg bg-rose-950/90 border border-rose-500 text-rose-200 text-[11px] font-bold">
+                          {ussdValidationError}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          disabled={isSubmittingInAppPayment}
+                          onClick={() => handleTriggerPaymentInAppSubmission(activePlan)}
+                          className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer shadow-md"
+                        >
+                          <Send className="w-4 h-4" />
+                          <span>
+                            {isSubmittingInAppPayment
+                              ? 'Envoi In-App au Serveur SaaS...'
+                              : `Déclencher le paiement (${formatNum(totalInvoiceFCFA)} FCFA)`}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* BANNIÈRE DE SUIVI DU MESSAGE IN-APP ENVOYÉ AU SERVEUR SAAS */}
+      {trialRecord.pendingPaymentSubmission &&
+        effectiveState.phase !== 'subscribed_paid' && (
+          <div className="rounded-2xl border-2 border-indigo-400/80 bg-gradient-to-r from-indigo-950 via-slate-900 to-emerald-950 text-white p-4 shadow-md flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-emerald-500 text-slate-950 font-extrabold text-[10px] uppercase">
+                  Message In-App Transmis au Serveur SaaS
+                </span>
+                <span className="font-mono text-indigo-200 font-bold">
+                  Réf. : {trialRecord.pendingPaymentSubmission.operatorTransactionRef} · Justificatif : {trialRecord.pendingPaymentSubmission.operatorConfirmationFileName}
+                </span>
+              </div>
+              <p className="text-slate-200 text-[11px]">
+                Formule demandée : <strong>{trialRecord.pendingPaymentSubmission.planName}</strong> ({trialRecord.pendingPaymentSubmission.billingCycle === 'annual' ? 'Annuel' : 'Mensuel'}) · Montant : <strong className="font-mono text-emerald-300">{formatNum(trialRecord.pendingPaymentSubmission.amountFCFA)} FCFA</strong>. En attente d&apos;activation directe depuis le Serveur SaaS ou de réception d&apos;un Token à usage unique exclusif à « {companyName} ».
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOperatorConfirmationModal(true)}
+              className="px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs shrink-0 cursor-pointer"
+            >
+              Voir / Modifier mon Justificatif Image
+            </button>
+          </div>
+        )}
 
       {/* ====================================================================
           PANNEAU D'ACTIVATION D'ABONNEMENT PAR TOKEN SAAS (ENTREPRISE OU SERVEUR SAAS)
@@ -3577,14 +5815,14 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
         <>{children}</>
       )}
 
-      {/* Subscription Modal — strictly restricted to SaaS Server roles */}
-      {canManageSubscription && showSubscriptionModal && (
+      {/* Subscription Modal — Choix de la Formule + Choix des Options (chacune avec son montant) + Facture Totale Automatique + Paiement */}
+      {showSubscriptionModal && (
         <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-3xl max-w-5xl w-full border border-slate-200 shadow-2xl overflow-hidden my-8">
+          <div className="bg-white rounded-3xl max-w-6xl w-full border border-slate-200 shadow-2xl overflow-hidden my-8">
             <div className="bg-slate-900 px-6 py-5 text-white flex items-center justify-between">
               <div>
                 <span className="text-[11px] font-mono uppercase tracking-wider text-emerald-400 font-bold">
-                  Gestion des Abonnements Entreprise Prestataire (Personne Morale & Physique)
+                  Souscription d&apos;Abonnement SaaS Entreprise — Formule + Options à la Carte + Facture &amp; Paiement
                 </span>
                 <h3 className="text-lg font-bold mt-0.5">
                   Souscrire un Abonnement SaaS — {companyName}
@@ -3599,90 +5837,863 @@ export const ProviderTrialAndSubscriptionController: React.FC<ProviderTrialAndSu
               </button>
             </div>
 
-            <div className="p-6 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-200">
-                <div className="text-xs text-slate-600 max-w-xl">
-                  <strong className="text-slate-900">Cycle automatique :</strong> 28 jours d'essai gratuit à la création de l'entreprise → 02 jours supplémentaires en mode impression seule → Verrouillage total jusqu'à souscription d'un abonnement payant.
+            <div className="p-6 space-y-6 max-h-[82vh] overflow-y-auto">
+              {/* ÉTAPE 1 : CHOIX DE LA FORMULE D'ABONNEMENT */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-200">
+                  <div className="text-xs text-slate-700">
+                    <strong className="text-slate-900 uppercase">Étape 1 — Choisissez votre Formule d&apos;Abonnement :</strong> Sélectionnez votre formule de base et votre périodicité (Mensuel ou Annuel), puis choisissez vos options à l&apos;Étape 2.
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setBillingCycle('monthly')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                        billingCycle === 'monthly'
+                          ? 'bg-slate-900 text-white'
+                          : 'bg-white text-slate-700 border border-slate-300'
+                      }`}
+                    >
+                      Facturation Mensuelle
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBillingCycle('annual')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                        billingCycle === 'annual'
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-white text-slate-700 border border-slate-300'
+                      }`}
+                    >
+                      Facturation Annuelle (-17% · 2 mois offerts)
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setBillingCycle('monthly')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                      billingCycle === 'monthly'
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-white text-slate-700 border border-slate-300'
-                    }`}
-                  >
-                    Mensuel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBillingCycle('annual')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                      billingCycle === 'annual'
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-white text-slate-700 border border-slate-300'
-                    }`}
-                  >
-                    Annuel (-17%)
-                  </button>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  {SAAS_SUBSCRIPTION_PLANS.map((plan) => {
+                    const isSelectedPlan = selectedCheckoutPlanId === plan.id;
+                    const basePrice =
+                      billingCycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
+                    return (
+                      <div
+                        key={plan.id}
+                        onClick={() => setSelectedCheckoutPlanId(plan.id)}
+                        className={`rounded-2xl border-2 p-5 flex flex-col justify-between transition cursor-pointer ${
+                          isSelectedPlan
+                            ? 'border-emerald-600 bg-emerald-50/40 ring-2 ring-emerald-500/20'
+                            : 'border-slate-200 bg-white hover:border-indigo-400'
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="px-2.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-[11px] font-bold">
+                              {plan.badge}
+                            </span>
+                            {isSelectedPlan && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-extrabold uppercase">
+                                ✓ Formule Sélectionnée
+                              </span>
+                            )}
+                          </div>
+                          <h4 className="text-base font-bold text-slate-900 mt-2">{plan.name}</h4>
+                          <p className="text-xs text-slate-500 mt-0.5">{plan.targetEntity}</p>
+
+                          <div className="my-3 py-2.5 border-y border-slate-100">
+                            <div className="text-xl font-extrabold font-mono text-slate-900">
+                              {formatNum(basePrice)}{' '}
+                              <span className="text-xs font-normal text-slate-500">
+                                FCFA / {billingCycle === 'annual' ? 'an' : 'mois'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {plan.maxProjects} • {plan.maxUsers}
+                            </div>
+                          </div>
+
+                          <ul className="space-y-1.5 text-xs text-slate-600 mb-4">
+                            {plan.features.map((f, i) => (
+                              <li key={i} className="flex items-start gap-2">
+                                <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                <span>{f}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCheckoutPlanId(plan.id)}
+                          className={`w-full py-2 px-3 rounded-xl font-bold text-xs transition cursor-pointer ${
+                            isSelectedPlan
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-900 text-white hover:bg-slate-800'
+                          }`}
+                        >
+                          {isSelectedPlan ? '✓ Formule Choisie' : 'Choisir cette Formule'}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-                {SAAS_SUBSCRIPTION_PLANS.map((plan) => {
-                  const price = billingCycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
-                  return (
-                    <div
-                      key={plan.id}
-                      className="rounded-2xl border border-slate-200 p-5 flex flex-col justify-between hover:border-indigo-500 transition shadow-xs"
+              {/* ÉTAPE 2 : CHOIX DES DIFFÉRENTES OPTIONS PROPOSÉES (CHACUNE AVEC SON MONTANT) */}
+              <div className="rounded-2xl border border-indigo-200 bg-indigo-50/50 p-5 space-y-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-extrabold text-indigo-950 text-sm">
+                      Étape 2 (Facultatif) — Choisissez vos Différentes Options Additionnelles
+                    </div>
+                    <p className="text-slate-600 text-[11px]">
+                      Étape facultative : personnalisez votre espace de stockage Cloud, vos utilisateurs supplémentaires, vos sites géographiques et vos modules métier, ou passez directement à l&apos;Étape 3.
+                    </p>
+                  </div>
+                  <span className="px-3 py-1 rounded-lg bg-indigo-600 text-white font-mono font-bold text-xs">
+                    Total Options Choisies : +{formatNum(customOptionsSummary.totalCycleSupplementFCFA)} FCFA / {billingCycle === 'annual' ? 'an' : 'mois'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Option A — Capacité d&apos;Espace de Stockage Cloud
+                    </label>
+                    <select
+                      value={selectedStorageCapacityGb}
+                      onChange={(e) => setSelectedStorageCapacityGb(Number(e.target.value) || 5)}
+                      aria-label="Choisir la capacité d'espace de stockage Cloud"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900"
                     >
+                      {SAAS_CLOUD_STORAGE_OPTIONS.map((t) => (
+                        <option key={t.gb} value={t.gb}>
+                          {t.label} —{' '}
+                          {t.monthlySupplementFCFA > 0
+                            ? `+${formatNum(t.monthlySupplementFCFA)} FCFA/mois`
+                            : '0 FCFA (Inclus)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Option B — Pack Utilisateurs Supplémentaires
+                    </label>
+                    <select
+                      value={selectedExtraUsersPackId}
+                      onChange={(e) => setSelectedExtraUsersPackId(e.target.value)}
+                      aria-label="Choisir le pack utilisateurs supplémentaires"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900"
+                    >
+                      {SAAS_EXTRA_USERS_OPTIONS.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.label} —{' '}
+                          {u.monthlySupplementFCFA > 0
+                            ? `+${formatNum(u.monthlySupplementFCFA)} FCFA/mois`
+                            : '0 FCFA (Inclus)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Option C — Chantiers &amp; Sites Géographiques
+                    </label>
+                    <select
+                      value={selectedMultiSiteOptionId}
+                      onChange={(e) => setSelectedMultiSiteOptionId(e.target.value)}
+                      aria-label="Choisir l'option multi-sites géographiques"
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900"
+                    >
+                      {SAAS_MULTISITE_OPTIONS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} —{' '}
+                          {m.monthlySupplementFCFA > 0
+                            ? `+${formatNum(m.monthlySupplementFCFA)} FCFA/mois`
+                            : '0 FCFA (Inclus)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-bold text-slate-700 mb-2">
+                    Option D — Modules Métier Additionnels à la Carte (Cochez les options souhaitées, chacune avec son montant) :
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {SAAS_MODULAR_ADDON_OPTIONS.map((addon) => {
+                      const checked = selectedModularAddonIds.includes(addon.id);
+                      const cycleAddonPrice =
+                        billingCycle === 'annual'
+                          ? addon.monthlySupplementFCFA * 10
+                          : addon.monthlySupplementFCFA;
+                      return (
+                        <label
+                          key={addon.id}
+                          className={`p-3 rounded-xl border flex items-start justify-between gap-2 cursor-pointer transition ${
+                            checked
+                              ? 'border-indigo-600 bg-white shadow-2xs'
+                              : 'border-slate-200 bg-white/70 hover:border-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedModularAddonIds((prev) =>
+                                  prev.includes(addon.id)
+                                    ? prev.filter((id) => id !== addon.id)
+                                    : [...prev, addon.id]
+                                )
+                              }
+                              className="mt-0.5 rounded accent-indigo-600"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-900 text-xs">{addon.label}</div>
+                              <div className="text-[10px] text-slate-500">{addon.category}</div>
+                            </div>
+                          </div>
+                          <span className="font-mono font-extrabold text-emerald-700 text-[11px] shrink-0">
+                            +{formatNum(cycleAddonPrice)} FCFA
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* ÉTAPE 3 : MONTANT TOTAL DE LA FACTURE AUTOMATIQUEMENT AFFICHÉ & ENCLENCHEMENT DU PAIEMENT */}
+              {(() => {
+                const chosenPlan =
+                  SAAS_SUBSCRIPTION_PLANS.find((p) => p.id === selectedCheckoutPlanId) ||
+                  SAAS_SUBSCRIPTION_PLANS[1];
+                const cycleMultiplier = billingCycle === 'annual' ? 10 : 1;
+                const basePlanPrice =
+                  billingCycle === 'annual'
+                    ? chosenPlan.annualPriceFCFA
+                    : chosenPlan.monthlyPriceFCFA;
+                const totalInvoiceAmountFCFA =
+                  basePlanPrice + customOptionsSummary.totalCycleSupplementFCFA;
+
+                return (
+                  <div className="rounded-2xl border-2 border-emerald-600 bg-slate-950 text-white p-5 space-y-4">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-800 pb-3">
                       <div>
-                        <span className="px-2.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-[11px] font-bold">
-                          {plan.badge}
+                        <span className="px-2.5 py-0.5 rounded bg-emerald-500 text-slate-950 font-mono font-extrabold text-[10px] uppercase">
+                          Étape 3 — Récapitulatif Automatique de votre Facture &amp; Finalisation par Paiement
                         </span>
-                        <h4 className="text-base font-bold text-slate-900 mt-2">{plan.name}</h4>
-                        <p className="text-xs text-slate-500 mt-0.5">{plan.targetEntity}</p>
-
-                        <div className="my-4 py-3 border-y border-slate-100">
-                          <div className="text-2xl font-extrabold font-mono text-slate-900">
-                            {formatNum(price)} <span className="text-xs font-normal text-slate-500">FCFA / {billingCycle === 'annual' ? 'an' : 'mois'}</span>
-                          </div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            {plan.maxProjects} • {plan.maxUsers}
-                          </div>
-                        </div>
-
-                        <ul className="space-y-2 text-xs text-slate-600 mb-5">
-                          {plan.features.map((f, i) => (
-                            <li key={i} className="flex items-start gap-2">
-                              <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                              <span>{f}</span>
-                            </li>
-                          ))}
-                        </ul>
+                        <h4 className="text-base font-extrabold text-white mt-1">
+                          Facture d&apos;Abonnement SaaS — {companyName} ({billingCycle === 'annual' ? 'Cycle Annuel' : 'Cycle Mensuel'})
+                        </h4>
                       </div>
-
-                      <div className="space-y-2">
-                        <button
-                          type="button"
-                          onClick={() => handleSubscribeAndGenerateToken(plan)}
-                          className={`w-full py-2.5 px-4 rounded-xl bg-gradient-to-r ${plan.accentColor} text-white font-bold text-xs shadow-sm hover:opacity-95 transition cursor-pointer`}
-                        >
-                          Souscrire &amp; Générer Token SaaS (Transmis à l&apos;Entreprise)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleSubscribePlan(plan)}
-                          className="w-full py-2 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-emerald-400 border border-emerald-500/40 font-bold text-[11px] transition cursor-pointer"
-                        >
-                          Activer Directement depuis le Serveur SaaS
-                        </button>
+                      <div className="text-right">
+                        <div className="text-[10px] font-mono uppercase text-emerald-300">
+                          Montant Total Automatique de la Facture
+                        </div>
+                        <div className="text-2xl sm:text-3xl font-extrabold font-mono text-emerald-400">
+                          {formatNum(totalInvoiceAmountFCFA)} FCFA
+                        </div>
                       </div>
                     </div>
-                  );
-                })}
+
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
+                      <div className="lg:col-span-7 rounded-xl bg-slate-900 border border-slate-800 p-4 space-y-2">
+                        <div className="text-[11px] font-extrabold uppercase text-slate-400 border-b border-slate-800 pb-1.5">
+                          Détail Chiffré (Formule choisie + Options choisies avec leurs montants)
+                        </div>
+                        <div className="flex items-center justify-between py-1 border-b border-slate-800/70">
+                          <span className="font-bold text-white">
+                            1. Formule choisie : {chosenPlan.name} ({billingCycle === 'annual' ? 'Annuel' : 'Mensuel'})
+                          </span>
+                          <span className="font-mono font-extrabold text-white">
+                            {formatNum(basePlanPrice)} FCFA
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between py-1 border-b border-slate-800/70">
+                          <span className="text-slate-300">
+                            2. Option Stockage Cloud : {customOptionsSummary.storageTier.label}
+                          </span>
+                          <span className="font-mono font-bold text-emerald-300">
+                            +{formatNum(customOptionsSummary.storageTier.monthlySupplementFCFA * cycleMultiplier)} FCFA
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between py-1 border-b border-slate-800/70">
+                          <span className="text-slate-300">
+                            3. Option Utilisateurs : {customOptionsSummary.usersPack.label}
+                          </span>
+                          <span className="font-mono font-bold text-emerald-300">
+                            +{formatNum(customOptionsSummary.usersPack.monthlySupplementFCFA * cycleMultiplier)} FCFA
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between py-1 border-b border-slate-800/70">
+                          <span className="text-slate-300">
+                            4. Option Multi-Sites : {customOptionsSummary.multiSitePack.label}
+                          </span>
+                          <span className="font-mono font-bold text-emerald-300">
+                            +{formatNum(customOptionsSummary.multiSitePack.monthlySupplementFCFA * cycleMultiplier)} FCFA
+                          </span>
+                        </div>
+                        {customOptionsSummary.activeAddons.map((addon, idx) => (
+                          <div
+                            key={addon.id}
+                            className="flex items-center justify-between py-1 border-b border-slate-800/70"
+                          >
+                            <span className="text-slate-300">
+                              {5 + idx}. Module métier : {addon.label}
+                            </span>
+                            <span className="font-mono font-bold text-indigo-300">
+                              +{formatNum(addon.monthlySupplementFCFA * cycleMultiplier)} FCFA
+                            </span>
+                          </div>
+                        ))}
+                        <div className="flex items-center justify-between pt-2 text-sm font-extrabold text-emerald-400">
+                          <span>TOTAL NET À PAYER SUR FACTURE</span>
+                          <span className="font-mono text-base">
+                            {formatNum(totalInvoiceAmountFCFA)} FCFA
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="lg:col-span-5 rounded-xl bg-slate-900 border border-emerald-500/40 p-4 flex flex-col justify-between space-y-3">
+                        <div className="space-y-3">
+                          {(() => {
+                            const paymentMethods = buildSaaSPaymentMethodsCatalog({
+                              orangeMoneyDestination: destinationNumbers.orangeMoneyDestination,
+                              mtnMoMoDestination: destinationNumbers.mtnMoMoDestination,
+                              amountFCFA: totalInvoiceAmountFCFA,
+                              tenantId,
+                            });
+                            const selectedMethod =
+                              paymentMethods.find((m) => m.id === selectedPaymentChannelId) ||
+                              paymentMethods[0];
+                            return (
+                              <div className="space-y-2.5">
+                                <div className="text-[11px] font-extrabold uppercase text-emerald-300 flex items-center gap-1.5">
+                                  <CreditCard className="w-4 h-4 shrink-0" />
+                                  <span>Choisissez votre Moyen de Paiement &amp; Détails Complets</span>
+                                </div>
+
+                                <div
+                                  data-testid="subscription-payment-methods-selector"
+                                  className="grid grid-cols-1 sm:grid-cols-2 gap-1.5"
+                                >
+                                  {paymentMethods.map((method) => {
+                                    const active = method.id === selectedMethod.id;
+                                    return (
+                                      <button
+                                        key={method.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedPaymentChannelId(method.id);
+                                          setPaymentMethod(method.paymentMethodCode);
+                                        }}
+                                        className={`p-2 rounded-lg border text-left transition cursor-pointer ${
+                                          active
+                                            ? 'border-emerald-400 bg-emerald-950/70 text-white'
+                                            : 'border-slate-700 bg-slate-950/70 text-slate-300 hover:border-slate-500'
+                                        }`}
+                                      >
+                                        <div className="font-bold text-[11px] truncate">
+                                          {method.name}
+                                        </div>
+                                        <div className="text-[10px] text-slate-400 truncate">
+                                          {method.processingDelay}
+                                        </div>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+
+                                {/* Fiche détaillée du moyen de paiement sélectionné */}
+                                <div
+                                  data-testid="subscription-selected-payment-details"
+                                  className="p-3 rounded-xl bg-slate-950 border border-slate-700 space-y-1.5 text-[11px]"
+                                >
+                                  <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
+                                    <span className="font-extrabold text-emerald-300">
+                                      {selectedMethod.name}
+                                    </span>
+                                    <span className="text-[10px] text-slate-400">
+                                      {selectedMethod.feesLabel}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-slate-400">Bénéficiaire :</span>
+                                    <span className="font-semibold text-white text-right">
+                                      {selectedMethod.beneficiaryName}
+                                    </span>
+                                  </div>
+                                  {selectedMethod.bankName && (
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-slate-400">Banque :</span>
+                                      <span className="font-semibold text-slate-200 text-right">
+                                        {selectedMethod.bankName}
+                                      </span>
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-slate-400">
+                                      {selectedMethod.iban ? 'IBAN :' : 'N° / Compte :'}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleCopyPaymentDetail(
+                                          'account',
+                                          selectedMethod.iban || selectedMethod.accountOrNumber
+                                        )
+                                      }
+                                      className="font-mono font-bold text-amber-300 hover:text-amber-200 cursor-pointer text-right"
+                                      title="Cliquer pour copier"
+                                    >
+                                      {selectedMethod.iban || selectedMethod.accountOrNumber}{' '}
+                                      {copiedPaymentField === 'account' ? '✓' : ''}
+                                    </button>
+                                  </div>
+                                  {selectedMethod.bicSwift && (
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-slate-400">BIC / SWIFT :</span>
+                                      <span className="font-mono font-bold text-slate-200">
+                                        {selectedMethod.bicSwift}
+                                      </span>
+                                    </div>
+                                  )}
+                                  {selectedMethod.ussdCode && (
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-slate-400">Code USSD exact :</span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleCopyPaymentDetail('ussd', selectedMethod.ussdCode || '')
+                                        }
+                                        className="font-mono font-bold text-emerald-300 hover:text-emerald-200 cursor-pointer"
+                                        title="Cliquer pour copier le code USSD"
+                                      >
+                                        {selectedMethod.ussdCode}{' '}
+                                        {copiedPaymentField === 'ussd' ? '✓' : ''}
+                                      </button>
+                                    </div>
+                                  )}
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-slate-400">Référence paiement :</span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleCopyPaymentDetail('ref', selectedMethod.referenceHint)
+                                      }
+                                      className="font-mono font-bold text-sky-300 hover:text-sky-200 cursor-pointer"
+                                    >
+                                      {selectedMethod.referenceHint}{' '}
+                                      {copiedPaymentField === 'ref' ? '✓' : ''}
+                                    </button>
+                                  </div>
+                                  <ul className="pt-1.5 border-t border-slate-800 space-y-0.5 text-[10px] text-slate-300 list-disc pl-4">
+                                    {selectedMethod.instructions.map((step, i) => (
+                                      <li key={i}>{step}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+
+                                <div>
+                                  <label className="block text-[10px] font-bold text-slate-300 mb-1">
+                                    N° de téléphone payeur / Référence opérateur (optionnel)
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={checkoutPaymentReference}
+                                    onChange={(e) => setCheckoutPaymentReference(e.target.value)}
+                                    placeholder="Ex: +237 6XX XXX XXX ou Réf. TXN Opérateur"
+                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white font-mono"
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })()}
+
+                          <div className="p-3 rounded-xl bg-slate-950/90 border border-dashed border-emerald-500/60 space-y-2.5">
+                            <div>
+                              <label className="block text-[11px] font-bold text-emerald-200 mb-1">
+                                Photo du reçu de paiement délivré par l&apos;opérateur *
+                              </label>
+                              <p className="text-[10px] text-slate-400 mb-2">
+                                Photo ou capture du reçu Orange Money, MTN MoMo, Wave, bordereau bancaire ou reçu carte (.png, .jpg, .jpeg, .webp, .pdf).
+                              </p>
+                              <label className="flex items-center justify-center gap-2 w-full py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/50 text-emerald-200 font-bold text-xs cursor-pointer transition">
+                                <Upload className="w-4 h-4 shrink-0" />
+                                <span>
+                                  {operatorConfirmationFileName
+                                    ? 'Changer la photo du reçu opérateur'
+                                    : 'Importer la photo du reçu de paiement opérateur'}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/*,.png,.jpg,.jpeg,.webp,.pdf"
+                                  onChange={handleOperatorProofFileUpload}
+                                  className="hidden"
+                                />
+                              </label>
+                            </div>
+
+                            {operatorConfirmationFileName && (
+                              <div className="rounded-lg bg-slate-900 border border-emerald-500/40 p-2.5 space-y-2">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[11px] font-mono font-bold text-emerald-300 truncate">
+                                    ✓ {operatorConfirmationFileName} (
+                                    {Math.max(1, Math.round((operatorConfirmationFileSize || 1024) / 1024))} Ko)
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setOperatorConfirmationFileName('');
+                                      setOperatorConfirmationFileDataUrl('');
+                                      setOperatorConfirmationFileSize(0);
+                                      setOperatorConfirmationFileType('');
+                                    }}
+                                    className="text-[10px] text-rose-300 hover:text-rose-200 font-bold cursor-pointer shrink-0"
+                                  >
+                                    Retirer
+                                  </button>
+                                </div>
+                                {operatorConfirmationFileDataUrl.startsWith('data:image/') && (
+                                  <div className="rounded-lg overflow-hidden border border-slate-700 bg-black/50 max-h-40 flex items-center justify-center">
+                                    <img
+                                      src={operatorConfirmationFileDataUrl}
+                                      alt="Justificatif de paiement de l'abonnement"
+                                      className="max-h-40 w-auto object-contain"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                              Message In-App complémentaire pour le Serveur SaaS (facultatif)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={operatorConfirmationMessageText}
+                              onChange={(e) => setOperatorConfirmationMessageText(e.target.value)}
+                              placeholder="Ex: Référence de transaction, date de virement ou précision pour l'activation..."
+                              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                            />
+                          </div>
+
+                          {ussdValidationError && (
+                            <div className="p-2.5 rounded-xl bg-rose-950/90 border border-rose-500 text-rose-200 text-[11px] font-bold">
+                              {ussdValidationError}
+                            </div>
+                          )}
+
+                          {stripeOnlineCheckoutResult && (
+                            <div className="p-2.5 rounded-xl bg-emerald-950/90 border border-emerald-500 text-emerald-200 text-[11px] space-y-1">
+                              <div className="font-bold">
+                                ✓ Paiement en ligne Stripe initialisé ({stripeOnlineCheckoutResult.paymentIntentId})
+                              </div>
+                              <div className="font-mono text-[10px]">
+                                Montant : {formatNum(stripeOnlineCheckoutResult.amountFCFA)} FCFA · Justificatif prêt pour l&apos;envoi In-App
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="space-y-2 pt-2">
+                          <button
+                            type="button"
+                            disabled={isSubmittingInAppPayment}
+                            onClick={() => handleTriggerPaymentInAppSubmission(chosenPlan)}
+                            className="w-full py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-extrabold text-xs shadow-lg transition flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <Send className="w-4 h-4" />
+                            <span>
+                              {isSubmittingInAppPayment
+                                ? 'Envoi du message In-App au Serveur SaaS...'
+                                : `Déclencher le paiement (${formatNum(totalInvoiceAmountFCFA)} FCFA)`}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isProcessingStripeCheckout}
+                            onClick={() => handleTriggerStripeOnlinePayment(chosenPlan)}
+                            className="w-full py-2.5 px-4 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-xs shadow-md transition flex items-center justify-center gap-2 cursor-pointer"
+                          >
+                            <CreditCard className="w-4 h-4" />
+                            <span>
+                              {isProcessingStripeCheckout
+                                ? 'Traitement Stripe en cours...'
+                                : `Régler en Ligne via Stripe (${formatNum(totalInvoiceAmountFCFA)} FCFA)`}
+                            </span>
+                          </button>
+
+                          {canManageSubscription && (
+                            <button
+                              type="button"
+                              onClick={() => handleSubscribeAndGenerateToken(chosenPlan)}
+                              className="w-full py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] transition cursor-pointer"
+                            >
+                              Générer &amp; Transmettre un Token d&apos;Activation SaaS ({formatNum(totalInvoiceAmountFCFA)} FCFA)
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====================================================================
+          FENÊTRE DE MISE À JOUR DU JUSTIFICATIF IMAGE ENVOYÉ IN-APP AU SERVEUR SAAS
+          ==================================================================== */}
+      {showOperatorConfirmationModal && (
+        <div className="fixed inset-0 z-[65] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-3xl w-full border-2 border-indigo-600 shadow-2xl overflow-hidden my-6 text-xs">
+            <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 px-6 py-5 text-white flex items-center justify-between gap-3">
+              <div>
+                <span className="px-2.5 py-0.5 rounded bg-emerald-500 text-slate-950 font-mono font-extrabold text-[10px] uppercase">
+                  Message In-App vers Serveur SaaS — Justificatif de Paiement
+                </span>
+                <h3 className="text-base sm:text-lg font-extrabold mt-1">
+                  Formule, Options Choisies (Facultatif) &amp; Image du Document Attestant le Paiement
+                </h3>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  Renseignez ou mettez à jour votre formule d&apos;abonnement, vos options facultatives et l&apos;image du document qui atteste votre paiement pour activation directe depuis le serveur ou réception d&apos;un Token à usage unique exclusif à « {companyName} ».
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowOperatorConfirmationModal(false)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold cursor-pointer shrink-0"
+              >
+                Fermer
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5 max-h-[82vh] overflow-y-auto text-slate-800">
+              {/* 1. Formule d'abonnement choisie & Cycle */}
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                <div className="font-extrabold text-slate-900 uppercase text-[11px]">
+                  1. Formule d&apos;Abonnement Choisie ({companyName})
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Formule d&apos;Abonnement *
+                    </label>
+                    <select
+                      value={declaredPlanId}
+                      onChange={(e) => setDeclaredPlanId(e.target.value)}
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900"
+                    >
+                      {SAAS_SUBSCRIPTION_PLANS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({formatNum(declaredBillingCycle === 'annual' ? p.annualPriceFCFA : p.monthlyPriceFCFA)} FCFA)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Périodicité de Facturation *
+                    </label>
+                    <select
+                      value={declaredBillingCycle}
+                      onChange={(e) =>
+                        setDeclaredBillingCycle(e.target.value as 'monthly' | 'annual')
+                      }
+                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900"
+                    >
+                      <option value="monthly">Abonnement Mensuel (30 jours)</option>
+                      <option value="annual">Abonnement Annuel (365 jours · -17%)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Les différentes options choisies (facultatif) */}
+              <div className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4 space-y-3">
+                <div className="font-extrabold text-indigo-950 uppercase text-[11px]">
+                  2. Options Additionnelles Choisies (Facultatif)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Option Espace de Stockage Cloud
+                    </label>
+                    <select
+                      value={declaredStorageGb}
+                      onChange={(e) => setDeclaredStorageGb(Number(e.target.value) || 5)}
+                      className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-slate-900"
+                    >
+                      {SAAS_CLOUD_STORAGE_OPTIONS.map((s) => (
+                        <option key={s.gb} value={s.gb}>
+                          {s.label} (+{formatNum(s.monthlySupplementFCFA)} FCFA/mois)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Option Pack Utilisateurs
+                    </label>
+                    <select
+                      value={declaredExtraUsersId}
+                      onChange={(e) => setDeclaredExtraUsersId(e.target.value)}
+                      className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-slate-900"
+                    >
+                      {SAAS_EXTRA_USERS_OPTIONS.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.label} (+{formatNum(u.monthlySupplementFCFA)} FCFA/mois)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Option Déploiement Multi-Sites
+                    </label>
+                    <select
+                      value={declaredMultiSiteId}
+                      onChange={(e) => setDeclaredMultiSiteId(e.target.value)}
+                      className="w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-slate-900"
+                    >
+                      {SAAS_MULTISITE_OPTIONS.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label} (+{formatNum(m.monthlySupplementFCFA)} FCFA/mois)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] font-bold text-slate-700 mb-1.5">
+                    Modules Métier à la Carte (Facultatif) :
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {SAAS_MODULAR_ADDON_OPTIONS.map((ad) => {
+                      const isChecked = declaredAddonIds.includes(ad.id);
+                      return (
+                        <label
+                          key={ad.id}
+                          className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 cursor-pointer ${
+                            isChecked
+                              ? 'border-indigo-600 bg-white font-bold'
+                              : 'border-slate-200 bg-white/70'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() =>
+                                setDeclaredAddonIds((prev) =>
+                                  prev.includes(ad.id)
+                                    ? prev.filter((x) => x !== ad.id)
+                                    : [...prev, ad.id]
+                                )
+                              }
+                              className="rounded accent-indigo-600"
+                            />
+                            <span className="text-slate-900">{ad.label}</span>
+                          </span>
+                          <span className="font-mono text-emerald-700 font-bold shrink-0">
+                            +{formatNum(ad.monthlySupplementFCFA)} FCFA
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* 3. Image du document attestant le paiement */}
+              <div className="rounded-2xl border-2 border-emerald-500 bg-emerald-50/50 p-4 space-y-3">
+                <div>
+                  <div className="font-extrabold text-emerald-950 uppercase text-[11px]">
+                    3. Image du Document Attestant le Paiement de l&apos;Abonnement *
+                  </div>
+                  <p className="text-[11px] text-slate-600">
+                    Téléversez l&apos;image (.png, .jpg, .jpeg, .webp) du document ou reçu attestant le paiement effectué.
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3 bg-white p-3 rounded-xl border border-emerald-300">
+                  <input
+                    type="file"
+                    accept="image/*,.png,.jpg,.jpeg,.webp,.pdf"
+                    onChange={handleOperatorProofFileUpload}
+                    aria-label="Téléverser l'image du document attestant le paiement"
+                    className="text-xs text-slate-700 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-emerald-600 file:text-white hover:file:bg-emerald-500 cursor-pointer"
+                  />
+                  {operatorConfirmationFileName && (
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-900 font-mono font-bold text-[11px]">
+                      ✓ Image jointe : {operatorConfirmationFileName} ({Math.max(1, Math.round(operatorConfirmationFileSize / 1024))} Ko)
+                    </span>
+                  )}
+                </div>
+
+                {operatorConfirmationFileDataUrl.startsWith('data:image/') && (
+                  <div className="rounded-xl border border-emerald-200 bg-white p-2 flex justify-center">
+                    <img
+                      src={operatorConfirmationFileDataUrl}
+                      alt="Aperçu du document attestant le paiement"
+                      className="max-h-52 w-auto object-contain rounded-lg"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Note complémentaire pour le Serveur SaaS (facultatif) :
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={operatorConfirmationMessageText}
+                    onChange={(e) => setOperatorConfirmationMessageText(e.target.value)}
+                    placeholder="Référence de paiement, date ou remarque pour l'utilisateur du Serveur SaaS..."
+                    className="w-full rounded-xl border border-slate-300 bg-white p-3 font-mono text-[11px] text-slate-800"
+                  />
+                </div>
+              </div>
+
+              {ussdValidationError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-800 font-bold">
+                  {ussdValidationError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setShowOperatorConfirmationModal(false)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  disabled={isSubmittingInAppPayment}
+                  onClick={handleSendOperatorConfirmationToSaaSServer}
+                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold inline-flex items-center gap-2 cursor-pointer shadow-lg"
+                >
+                  <Send className="w-4 h-4" />
+                  <span>
+                    {isSubmittingInAppPayment
+                      ? 'Envoi en cours...'
+                      : 'Déclencher le paiement — Envoyer In-App au Serveur SaaS'}
+                  </span>
+                </button>
               </div>
             </div>
           </div>

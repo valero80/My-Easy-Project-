@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth } from 'firebase/auth';
 import {
   getFirestore,
   initializeFirestore,
@@ -41,7 +41,6 @@ function initFirestoreInstance(): Firestore {
 
 export const db = initFirestoreInstance();
 export const auth = getAuth(app);
-export const googleProvider = new GoogleAuthProvider();
 
 if (typeof window !== 'undefined') {
   window.addEventListener('online', () => {

@@ -27,13 +27,18 @@ import {
   formatClientDocumentLines,
   parseDocumentRubriquesFromSummary,
   resolveDocumentLayoutPreset,
+  getPermanentSavedLetterhead,
+  savePermanentLetterheadToStorage,
 } from '../utils/exporters';
 import {
   Currency,
   CURRENCY_CONFIG,
+  Language,
+  SUPPORTED_CLIENT_LANGUAGES,
   convertCurrencyAmount,
   getDefaultExchangeRate,
   getOfficialCurrencyCode,
+  resolveClientPreferredLanguage,
 } from '../utils/i18n';
 import { MyEasyProjectLogo } from './MyEasyProjectLogo';
 
@@ -64,7 +69,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
   countryName,
   decryptedNotes,
   decryptedNote,
-  customization = DEFAULT_DOC_CUSTOMIZATION,
+  customization: customizationProp = DEFAULT_DOC_CUSTOMIZATION,
   onClose,
   onEditDraft,
   onValidateDraft,
@@ -73,6 +78,13 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
   onOpenShareModal,
   onOpenTemplateStudio,
 }) => {
+  const savedPermLetterhead = getPermanentSavedLetterhead((customizationProp as any)?.tenantId);
+  const customization: DocumentCustomizationConfig = {
+    ...DEFAULT_DOC_CUSTOMIZATION,
+    ...savedPermLetterhead,
+    ...customizationProp,
+  };
+  const [letterheadSavedFeedback, setLetterheadSavedFeedback] = useState(false);
   const doc = (docItem || docProp)!;
   const resolvedNote = decryptedNote ?? decryptedNotes;
   const providerCurrencyCode = getOfficialCurrencyCode(doc.currency);
@@ -82,6 +94,12 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
   );
   const [selectedClientCurrency, setSelectedClientCurrency] = useState<Currency>(
     initialClientCurrency
+  );
+  const [selectedPdfLanguage, setSelectedPdfLanguage] = useState<Language>(() =>
+    resolveClientPreferredLanguage(
+      doc.preferredLanguage || doc.clientProfile?.preferredLanguage,
+      'fr'
+    )
   );
   const [printInClientCurrency, setPrintInClientCurrency] = useState<boolean>(
     Boolean(doc.printInClientCurrency && initialClientCurrency !== providerCurrencyCode)
@@ -116,7 +134,8 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
   );
   const [previewPreset, setPreviewPreset] = useState<DocumentLayoutPreset>(initialPreset);
 
-  const effectiveHexColor = doc.headerHexColor || customization.headerHexColor || '#0F172A';
+  const effectiveHexColor =
+    customization.headerHexColor || doc.headerHexColor || '#0F172A';
   const showLogo = customization.showLogo !== false;
   const showSignatures = customization.showSignatureBoxes !== false;
 
@@ -218,6 +237,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
         templateLayout: previewPreset,
         headerHexColor: effectiveHexColor,
         clientCurrency: selectedClientCurrency,
+        preferredLanguage: selectedPdfLanguage,
         exchangeRate: customExchangeRate,
         printInClientCurrency: useClientCurr,
         decryptedConfidentialNote: resolvedNote,
@@ -230,6 +250,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
         printInClientCurrency: useClientCurr,
         targetCurrency: selectedClientCurrency,
         exchangeRate: customExchangeRate,
+        language: selectedPdfLanguage,
       }
     );
   };
@@ -292,9 +313,9 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
   const isDetailedProjectReport = previewPreset === 'detailed_project_report';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-3 sm:p-6 overflow-y-auto">
+    <div className="mep-print-document-modal fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-3 sm:p-6 overflow-y-auto">
       <div
-        className={`w-full ${
+        className={`mep-print-sheet w-full ${
           isLandscape ? 'max-w-7xl' : 'max-w-5xl'
         } rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[94vh] transition-all duration-200`}
       >
@@ -314,6 +335,31 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  savePermanentLetterheadToStorage(
+                    {
+                      ...customization,
+                      layoutPreset: previewPreset,
+                    },
+                    (customization as any)?.tenantId,
+                    companyName,
+                    companyLogo
+                  );
+                  setLetterheadSavedFeedback(true);
+                  window.setTimeout(() => setLetterheadSavedFeedback(false), 3000);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-400/50 text-emerald-300 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="Sauvegarder définitivement ce papier entête d'entreprise afin qu'il soit toujours utilisé dans tous les documents"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>
+                  {letterheadSavedFeedback
+                    ? 'Papier Entête Sauvegardé Définitivement ✓'
+                    : 'Sauvegarder Papier Entête Définitivement'}
+                </span>
+              </button>
               {onOpenTemplateStudio && (
                 <button
                   onClick={onOpenTemplateStudio}
@@ -368,9 +414,12 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
               <button
                 onClick={() => handleDownloadPDF()}
                 className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                title={`Télécharger le PDF en ${selectedPdfLanguage.toUpperCase()} (${officialCurrencyCode})`}
               >
                 <Download className="w-4 h-4" />
-                <span>PDF ({officialCurrencyCode})</span>
+                <span>
+                  PDF {selectedPdfLanguage.toUpperCase()} ({officialCurrencyCode})
+                </span>
               </button>
               <button
                 onClick={onClose}
@@ -403,6 +452,24 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                 {Object.values(CURRENCY_CONFIG).map((c) => (
                   <option key={c.code} value={c.code}>
                     {c.code} — {c.name} ({c.symbol})
+                  </option>
+                ))}
+              </select>
+
+              <span className="text-[11px] font-bold text-sky-300 flex items-center gap-1 ml-1">
+                <span>Langue PDF :</span>
+              </span>
+              <select
+                aria-label="Langue de génération du PDF"
+                value={selectedPdfLanguage}
+                onChange={(e) =>
+                  setSelectedPdfLanguage(resolveClientPreferredLanguage(e.target.value, 'fr'))
+                }
+                className="rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 text-[11px] font-mono font-bold text-sky-200 focus:border-sky-400 outline-none"
+              >
+                {SUPPORTED_CLIENT_LANGUAGES.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.shortLabel} — {opt.nativeName}
                   </option>
                 ))}
               </select>
@@ -506,9 +573,9 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
         </div>
 
         {/* Scrollable A4 Sheet Container (Portrait or Landscape) */}
-        <div className="p-4 sm:p-8 overflow-y-auto flex-1 flex justify-center bg-slate-200/70 dark:bg-slate-950/60">
+        <div className="mep-print-sheet p-4 sm:p-8 overflow-y-auto flex-1 flex justify-center bg-slate-200/70 dark:bg-slate-950/60">
           <div
-            className={`w-full ${
+            className={`mep-print-sheet w-full ${
               isLandscape
                 ? 'max-w-[1122px] min-h-[750px]'
                 : 'max-w-[794px] min-h-[1040px]'
@@ -517,6 +584,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
             <div>
               {/* Dynamic Corporate Header Banner */}
               <div
+                data-print-branding="true"
                 style={
                   isLightModern
                     ? {
@@ -526,7 +594,7 @@ export const DocumentPreviewModal: React.FC<DocumentPreviewModalProps> = ({
                       }
                     : { backgroundColor: effectiveHexColor }
                 }
-                className={`${isCompact ? 'px-6 py-4' : 'px-7 py-6'} ${
+                className={`mep-print-company-branding ${isCompact ? 'px-6 py-4' : 'px-7 py-6'} ${
                   isLightModern ? 'text-slate-900 border-b border-slate-200' : 'text-white'
                 } relative overflow-hidden`}
               >

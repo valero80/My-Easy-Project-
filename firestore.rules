@@ -205,6 +205,44 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidAttendanceRecord(data) {
+      return data.keys().hasAll([
+        'ownerId', 'tenantId', 'employeeId', 'employeeMatricule', 'employeeName',
+        'position', 'projectName', 'date', 'checkInTime', 'eventType',
+        'validationMethod', 'qrBadgePayload', 'biometricHash', 'status',
+        'timestampIso', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'ownerId', 'tenantId', 'employeeId', 'employeeMatricule', 'employeeName',
+        'position', 'projectName', 'date', 'checkInTime', 'checkOutTime',
+        'eventType', 'validationMethod', 'qrBadgePayload', 'biometricHash',
+        'status', 'timestampIso', 'createdAt', 'updatedAt'
+      ]) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId == request.auth.uid &&
+      data.tenantId is string && data.tenantId.size() >= 1 && data.tenantId.size() <= 128 &&
+      data.employeeId is string && data.employeeId.size() >= 1 && data.employeeId.size() <= 128 &&
+      data.employeeMatricule is string && data.employeeMatricule.size() >= 1 && data.employeeMatricule.size() <= 80 &&
+      data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 150 &&
+      data.position is string && data.position.size() <= 120 &&
+      data.projectName is string && data.projectName.size() <= 200 &&
+      data.date is string && data.date.size() <= 20 &&
+      data.checkInTime is string && data.checkInTime.size() <= 20 &&
+      (!('checkOutTime' in data) || (data.checkOutTime is string && data.checkOutTime.size() <= 20)) &&
+      data.eventType is string && data.eventType.size() <= 20 &&
+      data.eventType in ['check_in', 'break_start', 'break_end', 'check_out'] &&
+      data.validationMethod is string && data.validationMethod.size() <= 20 &&
+      data.validationMethod in ['qr_code', 'fingerprint', 'face'] &&
+      data.qrBadgePayload is string && data.qrBadgePayload.size() <= 500 &&
+      data.biometricHash is string && data.biometricHash.size() <= 200 &&
+      data.status is string && data.status.size() <= 20 &&
+      data.status in ['present', 'late', 'on_break', 'completed'] &&
+      data.timestampIso is string && data.timestampIso.size() >= 1 && data.timestampIso.size() <= 60 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // Collection Match Blocks
     // =========================================================================
@@ -342,6 +380,30 @@ service cloud.firestore {
            ]))
         );
       allow delete: if isVerifiedUser() && isValidId(alertId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /attendance_records/{recordId} {
+      allow get: if isVerifiedUser() && isValidId(recordId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser() && isValidId(recordId) &&
+        isValidAttendanceRecord(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(recordId) &&
+        isValidAttendanceRecord(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (existing().ownerId == request.auth.uid &&
+           existing().status != 'completed' &&
+           incoming().diff(existing()).affectedKeys().hasOnly([
+             'checkOutTime', 'eventType', 'status', 'timestampIso',
+             'biometricHash', 'qrBadgePayload', 'updatedAt'
+           ]))
+        );
+      allow delete: if isVerifiedUser() && isValidId(recordId) && (existing().ownerId == request.auth.uid || isAdmin());
     }
   }
 }

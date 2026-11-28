@@ -32,6 +32,8 @@ import {
   Award,
   BarChart3,
   Send,
+  Copy,
+  KeyRound,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -61,13 +63,18 @@ import {
   getStoredDigitalIdentitiesMemory,
   EnterpriseDigitalIdentityRecord,
 } from '../utils/serverMemorySync';
+import { fetchLiveOnlineEnterprisesFromServers } from '../utils/sessionAndScheduleManager';
 import {
   Currency,
   CURRENCY_CONFIG,
+  Language,
+  SUPPORTED_CLIENT_LANGUAGES,
   convertCurrencyAmount,
   getDefaultExchangeRate,
   getOfficialCurrencyCode,
+  resolveClientPreferredLanguage,
 } from '../utils/i18n';
+import { generateDefaultPassword } from '../utils/countries';
 import {
   getOrInitializeProviderTrialRecord,
   syncActivatedSubscriptionToClientStorage,
@@ -522,9 +529,11 @@ export const SaaSProactiveServerHub: React.FC<SaaSProactiveServerHubProps> = ({
 };
 
 interface ClientDirectoryAndLegalProfileManagerProps {
+  tenantId?: string;
   clientProfiles: ClientProfileRecord[];
   onSaveClientProfile: (profile: ClientProfileRecord) => void;
   onDeleteClientProfile?: (id: string) => void;
+  onRegisterClientAccount?: (clientAccount: any) => void;
   documents: ExportableDocument[];
   projects: ExportableProject[];
   providerCurrency: Currency;
@@ -541,9 +550,11 @@ interface ClientDirectoryAndLegalProfileManagerProps {
 export const ClientDirectoryAndLegalProfileManager: React.FC<
   ClientDirectoryAndLegalProfileManagerProps
 > = ({
+  tenantId = 'default_tenant',
   clientProfiles,
   onSaveClientProfile,
   onDeleteClientProfile,
+  onRegisterClientAccount,
   documents,
   projects,
   providerCurrency,
@@ -552,6 +563,7 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
   docCustomization,
   onOpenNewDocumentForClient,
   onPreviewDocument,
+  onTriggerToast,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [entityFilter, setEntityFilter] = useState<'all' | ClientEntityType>('all');
@@ -594,6 +606,7 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
     postalBox: '',
     country: '',
     preferredCurrency: providerCurrency,
+    preferredLanguage: 'fr',
     defaultExchangeRate: 1,
     bankAccountInfo: '',
     paymentTerms: 'Règlement sous 30 jours par virement bancaire ou Mobile Money',
@@ -602,12 +615,49 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
   };
 
   const [draft, setDraft] = useState<ClientProfileRecord>(emptyDraft);
-  const [clientAccountPassword, setClientAccountPassword] = useState<string>('MEP-CLIENT-2026!');
+  const [clientAccountPassword, setClientAccountPassword] = useState<string>(() =>
+    generateDefaultPassword('CLI')
+  );
   const [requireFirstLoginPasswordChange, setRequireFirstLoginPasswordChange] =
     useState<boolean>(true);
+  const [formEmailError, setFormEmailError] = useState<string>('');
+  const [createdClientDispatch, setCreatedClientDispatch] = useState<{
+    clientName: string;
+    companyName: string;
+    email: string;
+    defaultPassword: string;
+    phone?: string;
+    isNewAccount: boolean;
+  } | null>(null);
+  const [copiedClientCreds, setCopiedClientCreds] = useState<boolean>(false);
+
+  const findExistingClientPortalAccount = (emailToFind?: string) => {
+    const cleanMail = (emailToFind || '').trim().toLowerCase();
+    if (!cleanMail) return null;
+    try {
+      const raw = localStorage.getItem('mep_client_portal_accounts_v1');
+      const parsed: any[] = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(parsed)) return null;
+      const targetCompany = (companyName || 'Entreprise Prestataire').trim().toLowerCase();
+      return (
+        parsed.find(
+          (a) =>
+            a &&
+            (a.email || '').trim().toLowerCase() === cleanMail &&
+            ((a.tenantId && tenantId && a.tenantId === tenantId) ||
+              (a.companyName || '').trim().toLowerCase() === targetCompany)
+        ) ||
+        parsed.find((a) => a && (a.email || '').trim().toLowerCase() === cleanMail) ||
+        null
+      );
+    } catch {
+      return null;
+    }
+  };
 
   const openCreateModal = (type: ClientEntityType = 'personne_morale') => {
     setKycResult(null);
+    setFormEmailError('');
     setDraft({
       ...emptyDraft,
       id: `cli_${Date.now()}`,
@@ -619,15 +669,26 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
       preferredCurrency: providerCurrency,
       defaultExchangeRate: 1,
     });
+    setClientAccountPassword(generateDefaultPassword('CLI'));
+    setRequireFirstLoginPasswordChange(true);
     setShowModal(true);
   };
 
+  useEffect(() => {
+    const onOpenCli = () => openCreateModal('personne_morale');
+    window.addEventListener('mep-open-create-client-modal', onOpenCli);
+    return () => window.removeEventListener('mep-open-create-client-modal', onOpenCli);
+  }, [clientProfiles.length, providerCurrency]);
+
   const openEditModal = (profile: ClientProfileRecord) => {
     setKycResult(null);
+    setFormEmailError('');
+    const existingAcc = findExistingClientPortalAccount(profile.email);
     setDraft({
       ...emptyDraft,
       ...profile,
       preferredCurrency: getOfficialCurrencyCode(profile.preferredCurrency || providerCurrency),
+      preferredLanguage: resolveClientPreferredLanguage(profile.preferredLanguage, 'fr'),
       defaultExchangeRate:
         profile.defaultExchangeRate ||
         getDefaultExchangeRate(
@@ -635,6 +696,14 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
           profile.preferredCurrency || providerCurrency
         ),
     });
+    setClientAccountPassword(
+      existingAcc?.defaultPassword ||
+        existingAcc?.currentPassword ||
+        generateDefaultPassword('CLI')
+    );
+    setRequireFirstLoginPasswordChange(
+      existingAcc ? Boolean(existingAcc.mustChangePassword) : true
+    );
     setShowModal(true);
   };
 
@@ -685,6 +754,7 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
           phone: d.clientPhone || '',
           address: d.clientAddress || 'Siège Client',
           preferredCurrency: d.clientCurrency || d.currency || providerCurrency,
+          preferredLanguage: resolveClientPreferredLanguage(d.preferredLanguage, 'fr'),
           defaultExchangeRate:
             d.exchangeRate ||
             getDefaultExchangeRate(
@@ -735,60 +805,77 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
   const handleSubmitForm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft.name.trim()) return;
+    const cleanEmail = (draft.email || '').trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setFormEmailError(
+        "L'adresse e-mail du client est obligatoire : elle sert d'identifiant pour son compte client automatique."
+      );
+      return;
+    }
+    setFormEmailError('');
+
     const savedProfile: ClientProfileRecord = {
       ...draft,
+      email: cleanEmail,
       id: draft.id || `cli_${Date.now()}`,
       updatedAt: new Date().toISOString(),
     };
     onSaveClientProfile(savedProfile);
 
-    // Création / mise à jour automatique du Compte Client 24h/7j (Email + Mot de passe) selon le même mécanisme que les autres types de comptes
+    // Création / mise à jour automatique du Compte Client avec l'e-mail saisi + mot de passe par défaut généré automatiquement
+    let dispatchPayload: typeof createdClientDispatch = null;
     try {
-      const loginEmail = (
-        draft.email ||
-        `${draft.name
-          .toLowerCase()
-          .replace(/[^a-z0-9]/g, '')
-          .slice(0, 14)}@client-mep.com`
-      )
-        .trim()
-        .toLowerCase();
-      const pwd = (clientAccountPassword || 'MEP-CLIENT-2026!').trim();
       const raw = localStorage.getItem('mep_client_portal_accounts_v1');
       const existing: any[] = raw ? JSON.parse(raw) : [];
       const targetCompany = (companyName || 'Entreprise Prestataire').trim();
       const idx = existing.findIndex(
         (a) =>
-          (a.email || '').toLowerCase() === loginEmail &&
-          (a.companyName || '').trim().toLowerCase() === targetCompany.toLowerCase()
+          a &&
+          (a.email || '').trim().toLowerCase() === cleanEmail &&
+          ((tenantId && a.tenantId === tenantId) ||
+            (a.companyName || '').trim().toLowerCase() === targetCompany.toLowerCase())
       );
+      const prevAcc = idx >= 0 ? existing[idx] : null;
+      const generatedOrAssignedPwd =
+        (clientAccountPassword || '').trim() || generateDefaultPassword('CLI');
+      const effectivePwd = prevAcc?.currentPassword || generatedOrAssignedPwd;
+      const effectiveDefaultPwd = prevAcc?.defaultPassword || generatedOrAssignedPwd;
+      const effectiveMustChange = prevAcc
+        ? Boolean(prevAcc.mustChangePassword)
+        : Boolean(requireFirstLoginPasswordChange);
+
       const clientAccountRecord = {
-        id: idx >= 0 ? existing[idx].id : `cli_acc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        tenantId: idx >= 0 && existing[idx].tenantId ? existing[idx].tenantId : 'default_tenant',
-        fullName: draft.name.trim(),
-        email: loginEmail,
-        phoneCountryIso: 'CI',
-        phoneDialCode: '+225',
-        phoneNumber: draft.phone || draft.whatsappPhone || '0700000000',
+        ...(prevAcc || {}),
+        id:
+          prevAcc?.id ||
+          `cli_acc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        tenantId: tenantId || prevAcc?.tenantId || 'default_tenant',
+        primaryTenantId: tenantId || prevAcc?.primaryTenantId || 'default_tenant',
+        fullName: draft.name.trim().toUpperCase(),
+        email: cleanEmail,
+        phoneCountryIso: prevAcc?.phoneCountryIso || 'CI',
+        phoneDialCode: prevAcc?.phoneDialCode || '+225',
+        phoneNumber: draft.phone || draft.whatsappPhone || prevAcc?.phoneNumber || '0700000000',
         companyName: targetCompany,
-        role: 'collaborator',
+        role: 'viewer',
         accountPortalType: 'client_24_7',
         canAlsoUseClientAccount: true,
-        employeeMatricule: draft.clientCode || `CLI-${Date.now().toString().slice(-4)}`,
+        employeeMatricule: draft.clientCode || prevAcc?.employeeMatricule || `CLI-${Date.now().toString().slice(-4)}`,
         functionTitle:
           draft.entityType === 'personne_morale'
             ? 'Client Entreprise (Personne Morale)'
             : 'Client Particulier (Personne Physique)',
         department: 'Portail Client Multi-Prestataires (24h/7j)',
-        currentPassword: pwd,
-        defaultPassword: pwd,
-        passwordHash: pwd,
-        defaultTemporaryPassword: pwd,
-        mustChangePassword: requireFirstLoginPasswordChange,
+        currentPassword: effectivePwd,
+        defaultPassword: effectiveDefaultPwd,
+        passwordHash: effectivePwd,
+        defaultTemporaryPassword: effectiveDefaultPwd,
+        mustChangePassword: effectiveMustChange,
         isActivated: true,
         companySetupCompleted: true,
         accountStatus: 'active',
-        createdAt: new Date().toISOString(),
+        createdAt: prevAcc?.createdAt || new Date().toISOString(),
+        contractTerminated: false,
       };
       if (idx >= 0) {
         existing[idx] = clientAccountRecord;
@@ -796,11 +883,40 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
         existing.unshift(clientAccountRecord);
       }
       localStorage.setItem('mep_client_portal_accounts_v1', JSON.stringify(existing));
+
+      onRegisterClientAccount?.(clientAccountRecord);
+      fetch('/api/saas/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account: clientAccountRecord }),
+      }).catch(() => {});
+
+      if (!prevAcc || effectiveMustChange) {
+        dispatchPayload = {
+          clientName: draft.name.trim(),
+          companyName: targetCompany,
+          email: cleanEmail,
+          defaultPassword: effectiveDefaultPwd,
+          phone: draft.whatsappPhone || draft.phone,
+          isNewAccount: !prevAcc,
+        };
+      } else {
+        onTriggerToast?.(
+          `Fiche client mise à jour pour ${draft.name.trim()} (compte client ${cleanEmail} synchronisé).`
+        );
+      }
     } catch {
       // ignore storage errors
     }
 
     setShowModal(false);
+    if (dispatchPayload) {
+      setCopiedClientCreds(false);
+      setCreatedClientDispatch(dispatchPayload);
+      onTriggerToast?.(
+        `Fiche client créée et compte client généré pour ${cleanEmail} (mot de passe par défaut prêt à transmettre).`
+      );
+    }
   };
 
   const provCurrCode = getOfficialCurrencyCode(providerCurrency);
@@ -1028,32 +1144,64 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                   </div>
                   <div>
                     <span className="text-slate-400 block text-[10px]">
-                      Devise Officielle du Client :
+                      Devise &amp; Langue Factures PDF :
                     </span>
-                    <strong
-                      className={`font-mono ${
-                        hasDifferentCurrency
-                          ? 'text-amber-600 dark:text-amber-400'
-                          : 'text-blue-600 dark:text-blue-400'
-                      }`}
-                    >
-                      {clientCurr} ({CURRENCY_CONFIG[clientCurr]?.symbol})
-                      {hasDifferentCurrency
-                        ? ` · 1 ${provCurrCode} = ${exchangeRate} ${clientCurr}`
-                        : ' (Identique Prestataire)'}
-                    </strong>
+                    <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                      <strong
+                        className={`font-mono ${
+                          hasDifferentCurrency
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-blue-600 dark:text-blue-400'
+                        }`}
+                      >
+                        {clientCurr} ({CURRENCY_CONFIG[clientCurr]?.symbol})
+                        {hasDifferentCurrency
+                          ? ` · 1 ${provCurrCode} = ${exchangeRate} ${clientCurr}`
+                          : ''}
+                      </strong>
+                      <select
+                        aria-label={`Langue préférée des factures PDF pour ${client.name}`}
+                        value={resolveClientPreferredLanguage(client.preferredLanguage, 'fr')}
+                        onChange={(e) => {
+                          const nextLang = resolveClientPreferredLanguage(e.target.value, 'fr');
+                          onSaveClientProfile({
+                            ...client,
+                            preferredLanguage: nextLang,
+                          });
+                          onTriggerToast?.(
+                            `Langue des factures PDF de ${client.name} définie sur ${nextLang.toUpperCase()}.`
+                          );
+                        }}
+                        className="rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-mono font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                        title="Langue automatique utilisée lors de la génération des factures PDF de ce client (FR, EN, ES, DE)"
+                      >
+                        {SUPPORTED_CLIENT_LANGUAGES.map((opt) => (
+                          <option key={opt.code} value={opt.code}>
+                            PDF : {opt.shortLabel} ({opt.nativeName})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
                 </div>
 
-                {/* Recent Documents of this Client with 1-Click Print in Client Currency */}
+                {/* Recent Documents of this Client with 1-Click Print in Client Currency & Preferred Language */}
                 {clientDocs.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center justify-between">
                       <span>Documents rattachés ({clientDocs.length})</span>
-                      <span>Impression directe en devise client ({clientCurr})</span>
+                      <span>
+                        PDF auto ({clientCurr} ·{' '}
+                        {resolveClientPreferredLanguage(client.preferredLanguage, 'fr').toUpperCase()})
+                      </span>
                     </div>
                     <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                      {clientDocs.slice(0, 4).map((d) => (
+                      {clientDocs.slice(0, 4).map((d) => {
+                        const clientLang: Language = resolveClientPreferredLanguage(
+                          client.preferredLanguage || d.preferredLanguage,
+                          'fr'
+                        );
+                        return (
                         <div
                           key={d.id}
                           className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2 text-[11px]"
@@ -1067,13 +1215,14 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={() => {
                                 exportSingleDocumentToPDF(
                                   {
                                     ...d,
                                     clientProfile: client,
                                     clientEntityType: client.entityType,
                                     clientCurrency: clientCurr,
+                                    preferredLanguage: clientLang,
                                     exchangeRate,
                                     printInClientCurrency: true,
                                   },
@@ -1085,14 +1234,20 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                                     printInClientCurrency: true,
                                     targetCurrency: clientCurr,
                                     exchangeRate,
+                                    language: clientLang,
                                   }
-                                )
-                              }
+                                );
+                                onTriggerToast?.(
+                                  `Facture PDF ${d.docNumber} générée automatiquement en ${clientLang.toUpperCase()} (${clientCurr}).`
+                                );
+                              }}
                               className="px-2 py-1 rounded bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer"
-                              title={`Imprimer ce document converti dans la devise du client (${clientCurr})`}
+                              title={`Imprimer ce document en ${clientLang.toUpperCase()} et dans la devise du client (${clientCurr})`}
                             >
                               <Download className="w-3 h-3" />
-                              <span>PDF en {clientCurr}</span>
+                              <span>
+                                PDF {clientLang.toUpperCase()} ({clientCurr})
+                              </span>
                             </button>
                             {onPreviewDocument && (
                               <button
@@ -1103,6 +1258,7 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                                     clientProfile: client,
                                     clientEntityType: client.entityType,
                                     clientCurrency: clientCurr,
+                                    preferredLanguage: clientLang,
                                     exchangeRate,
                                   })
                                 }
@@ -1113,7 +1269,8 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -1121,21 +1278,55 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
 
               {/* Card Footer */}
               <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="font-mono text-[11px]">
-                  <span className="text-slate-500">
-                    Facturé :{' '}
-                    <strong className="text-slate-900 dark:text-white">
-                      {formatAmountSpaced(totalBilled)} {provCurrCode}
-                    </strong>
-                  </span>
-                  {hasDifferentCurrency && (
-                    <span className="ml-2 text-amber-600 dark:text-amber-400 font-bold">
-                      (≈{' '}
-                      {formatAmountSpaced(
-                        convertCurrencyAmount(totalBilled, provCurrCode, clientCurr, exchangeRate)
-                      )}{' '}
-                      {clientCurr})
+                <div className="space-y-1">
+                  <div className="font-mono text-[11px]">
+                    <span className="text-slate-500">
+                      Facturé :{' '}
+                      <strong className="text-slate-900 dark:text-white">
+                        {formatAmountSpaced(totalBilled)} {provCurrCode}
+                      </strong>
                     </span>
+                    {hasDifferentCurrency && (
+                      <span className="ml-2 text-amber-600 dark:text-amber-400 font-bold">
+                        (≈{' '}
+                        {formatAmountSpaced(
+                          convertCurrencyAmount(totalBilled, provCurrCode, clientCurr, exchangeRate)
+                        )}{' '}
+                        {clientCurr})
+                      </span>
+                    )}
+                  </div>
+                  {client.email && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-indigo-700 dark:text-indigo-300">
+                      <KeyRound className="w-3 h-3 shrink-0" />
+                      <span className="font-medium truncate max-w-[240px]">
+                        Compte client : <strong className="font-mono">{client.email}</strong>
+                      </span>
+                      {(() => {
+                        const acc = findExistingClientPortalAccount(client.email);
+                        if (!acc) return null;
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCopiedClientCreds(false);
+                              setCreatedClientDispatch({
+                                clientName: client.name,
+                                companyName: companyName || 'Entreprise Prestataire',
+                                email: acc.email,
+                                defaultPassword: acc.defaultPassword || acc.currentPassword,
+                                phone: client.whatsappPhone || client.phone,
+                                isNewAccount: false,
+                              });
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 border border-indigo-200 dark:border-indigo-800 font-bold hover:bg-indigo-100 cursor-pointer"
+                            title="Afficher / Transmettre les identifiants du client"
+                          >
+                            Transmettre accès
+                          </button>
+                        );
+                      })()}
+                    </div>
                   )}
                 </div>
 
@@ -1450,15 +1641,15 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                 </div>
               )}
 
-              {/* Section 2: Devise du Client & Taux de Change pour Impression */}
+              {/* Section 2: Devise, Langue Préférée PDF & Taux de Change pour Impression */}
               <div className="p-4 rounded-xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/60 space-y-3">
                 <div className="font-extrabold text-amber-950 dark:text-amber-300 uppercase text-[11px] flex items-center gap-1.5">
                   <Globe className="w-4 h-4" />
                   <span>
-                    2. Devise Utilisée par le Client &amp; Parité d&apos;Impression des Documents
+                    2. Devise, Langue Préférée des Factures PDF &amp; Parité d&apos;Impression
                   </span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
                     <label className="block font-semibold mb-1">
                       Devise Officielle du Client (ISO 4217) *
@@ -1487,8 +1678,28 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                   </div>
                   <div>
                     <label className="block font-semibold mb-1">
-                      Taux de Change (1 {provCurrCode} Prestataire = X{' '}
-                      {draft.preferredCurrency || provCurrCode} Client)
+                      Langue Préférée des Factures PDF *
+                    </label>
+                    <select
+                      value={resolveClientPreferredLanguage(draft.preferredLanguage, 'fr')}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          preferredLanguage: resolveClientPreferredLanguage(e.target.value, 'fr'),
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 font-semibold"
+                    >
+                      {SUPPORTED_CLIENT_LANGUAGES.map((opt) => (
+                        <option key={opt.code} value={opt.code}>
+                          {opt.shortLabel} — {opt.nativeName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold mb-1">
+                      Taux (1 {provCurrCode} = X {draft.preferredCurrency || provCurrCode})
                     </label>
                     <input
                       type="number"
@@ -1590,47 +1801,63 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                 </div>
               </div>
 
-              {/* Section 4: Création du Compte Client 24h/7j (Email + Mot de passe) à la création de la fiche */}
+              {/* Section 4: Création Automatique du Compte Client (Email de la fiche + Mot de passe par défaut auto-généré) */}
               <div className="p-4 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border-2 border-indigo-500/40 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-extrabold text-indigo-950 dark:text-indigo-200 uppercase text-[11px] flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 text-indigo-600" />
                     <span>
-                      4. Compte Client 24h/7j (Création Automatique avec Email &amp; Mot de passe sur la Page d&apos;Authentification)
+                      4. Compte Client Créé Automatiquement (Page d&apos;Authentification Unifiée)
                     </span>
                   </div>
                   <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-[10px]">
-                    Accessible 24h/24 et 7j/7
+                    Génération Automatique
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                  Ce compte permet au client de se connecter à tout moment (24h/7j) sur la Page d&apos;Authentification pour consulter ses états dans l&apos;entreprise prestataire (ou plusieurs entreprises prestataires), imprimer ses documents et solder ses états en ligne.
+                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                  L&apos;enregistrement de cette fiche crée automatiquement le compte du client avec son <strong>adresse e-mail</strong> et un <strong>mot de passe par défaut généré automatiquement</strong> à lui transmettre pour sa première connexion (modification obligatoire à la première authentification sur la même page que tous les utilisateurs).
                 </p>
+                {formEmailError && (
+                  <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                    {formEmailError}
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block font-semibold mb-1 text-indigo-950 dark:text-indigo-200">
-                      Adresse E-mail de Connexion du Client *
+                      Identifiant de Connexion (E-mail renseigné) *
                     </label>
                     <input
                       type="email"
                       required
                       value={draft.email}
-                      onChange={(e) => setDraft({ ...draft, email: e.target.value })}
+                      onChange={(e) => {
+                        setDraft({ ...draft, email: e.target.value });
+                        if (formEmailError) setFormEmailError('');
+                      }}
                       placeholder="client@entreprise.com"
                       className="w-full rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono font-bold"
                     />
                   </div>
                   <div>
-                    <label className="block font-semibold mb-1 text-indigo-950 dark:text-indigo-200">
-                      Mot de Passe du Compte Client *
-                    </label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block font-semibold text-indigo-950 dark:text-indigo-200">
+                        Mot de passe par défaut (auto-généré)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setClientAccountPassword(generateDefaultPassword('CLI'))}
+                        className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Régénérer</span>
+                      </button>
+                    </div>
                     <input
                       type="text"
-                      required
+                      readOnly
                       value={clientAccountPassword}
-                      onChange={(e) => setClientAccountPassword(e.target.value)}
-                      placeholder="MEP-CLIENT-2026!"
-                      className="w-full rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 px-3 py-2 font-mono font-bold text-emerald-700 dark:text-emerald-400"
+                      className="w-full rounded-lg border border-indigo-300 dark:border-indigo-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono font-bold text-emerald-700 dark:text-emerald-400 select-all"
                     />
                   </div>
                 </div>
@@ -1641,7 +1868,7 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                     onChange={(e) => setRequireFirstLoginPasswordChange(e.target.checked)}
                   />
                   <span>
-                    Demander au client de personnaliser son mot de passe lors de sa première connexion (même mécanisme de sécurité que les autres comptes)
+                    Exiger le changement de ce mot de passe par défaut lors de la première connexion du client
                   </span>
                 </label>
               </div>
@@ -1690,6 +1917,105 @@ export const ClientDirectoryAndLegalProfileManager: React.FC<
                 </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Transmission des identifiants générés automatiquement au Client */}
+      {createdClientDispatch && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md rounded-2xl border border-indigo-300 dark:border-indigo-800 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 text-xs">
+            <div className="flex items-start justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                    {createdClientDispatch.isNewAccount
+                      ? 'Compte Client créé automatiquement'
+                      : 'Identifiants du Compte Client'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {createdClientDispatch.clientName} · {createdClientDispatch.companyName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreatedClientDispatch(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+              Transmettez ces paramètres d&apos;authentification au client. Il devra se connecter sur la <strong>page de connexion unifiée</strong> (la même que le personnel) et personnaliser ce mot de passe par défaut dès sa première connexion.
+            </p>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500">Identifiant (Email) :</span>
+                <strong className="font-mono text-slate-900 dark:text-white select-all">
+                  {createdClientDispatch.email}
+                </strong>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                <span className="text-slate-500">Mot de passe par défaut :</span>
+                <strong className="font-mono text-sm font-black text-emerald-700 dark:text-emerald-400 select-all">
+                  {createdClientDispatch.defaultPassword}
+                </strong>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const textToCopy = `Accès Portail Client — ${createdClientDispatch.companyName}\nEmail : ${createdClientDispatch.email}\nMot de passe par défaut : ${createdClientDispatch.defaultPassword}\n(Modification obligatoire à la première connexion sur la page Connexion)`;
+                  navigator.clipboard?.writeText(textToCopy);
+                  setCopiedClientCreds(true);
+                  setTimeout(() => setCopiedClientCreds(false), 2000);
+                }}
+                className="py-2 px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>{copiedClientCreds ? 'Copié !' : 'Copier'}</span>
+              </button>
+
+              <a
+                href={`mailto:${encodeURIComponent(createdClientDispatch.email)}?subject=${encodeURIComponent(
+                  `Vos accès Portail Client — ${createdClientDispatch.companyName}`
+                )}&body=${encodeURIComponent(
+                  `Bonjour ${createdClientDispatch.clientName},\n\nVotre compte client a été créé suite à l'enregistrement de votre fiche chez ${createdClientDispatch.companyName}.\n\nIdentifiant (E-mail) : ${createdClientDispatch.email}\nMot de passe par défaut : ${createdClientDispatch.defaultPassword}\n\nConnectez-vous sur la page Connexion avec ces identifiants. Vous devrez modifier ce mot de passe dès votre première connexion.\n\nCordialement,\n${createdClientDispatch.companyName}`
+                )}`}
+                className="py-2 px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold inline-flex items-center justify-center gap-1.5"
+              >
+                <Mail className="w-3.5 h-3.5" />
+                <span>Email</span>
+              </a>
+
+              <a
+                href={`https://wa.me/${(createdClientDispatch.phone || '').replace(/[^0-9]/g, '')}?text=${encodeURIComponent(
+                  `Bonjour ${createdClientDispatch.clientName}, votre compte client (${createdClientDispatch.companyName}) est prêt.\nEmail : ${createdClientDispatch.email}\nMot de passe par défaut : ${createdClientDispatch.defaultPassword}\nÀ modifier lors de votre première connexion.`
+                )}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold inline-flex items-center justify-center gap-1.5"
+              >
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>WhatsApp</span>
+              </a>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setCreatedClientDispatch(null)}
+              className="w-full py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              Fermer
+            </button>
           </div>
         </div>
       )}
@@ -2046,8 +2372,17 @@ export const SaaSIntelligentWorkspaceModule: React.FC<
         if (Array.isArray(waData.messages)) setWaMessages(waData.messages);
       }
 
-      const syncReport = await autoBackfillExistingEnterprisesToServerMemories();
-      setServerIdentities(syncReport.identities);
+      const [syncReport, liveOverview] = await Promise.all([
+        autoBackfillExistingEnterprisesToServerMemories(),
+        fetchLiveOnlineEnterprisesFromServers(true),
+      ]);
+      if (liveOverview && liveOverview.digitalIdentities.length > 0) {
+        setServerIdentities(
+          liveOverview.digitalIdentities as EnterpriseDigitalIdentityRecord[]
+        );
+      } else {
+        setServerIdentities(syncReport.identities);
+      }
     } catch {
       setServerOnline(true);
       setServerIdentities(Object.values(getStoredDigitalIdentitiesMemory()));
@@ -2058,6 +2393,10 @@ export const SaaSIntelligentWorkspaceModule: React.FC<
 
   useEffect(() => {
     loadAllSaaSData();
+    const interval = window.setInterval(() => {
+      void fetchLiveOnlineEnterprisesFromServers(true);
+    }, 15000);
+    return () => window.clearInterval(interval);
   }, [tenantId, provCode, projects.length, documents.length, clientProfiles.length]);
 
   // Consolidated Clients (Morale + Physique)

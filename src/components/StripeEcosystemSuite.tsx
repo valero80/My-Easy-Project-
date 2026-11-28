@@ -242,13 +242,19 @@ export const StripeEcosystemSuite: React.FC<StripeEcosystemSuiteProps> = ({
   const [isProcessingAction, setIsProcessingAction] = useState(false);
 
   // Checkout / PaymentIntent Form State
-  const payableDocuments = documents.filter(
-    (d) =>
+  const payableDocuments = documents.filter((d) => {
+    const remaining = Math.max(
+      0,
+      Number(((Number(d.totalAmount) || 0) - (Number(d.paidAmount) || 0)).toFixed(2))
+    );
+    return (
       (d.docType === 'invoice' || d.docType === 'proforma') &&
+      d.status !== 'paid' &&
       d.status !== 'cancelled' &&
       d.status !== 'rejected' &&
-      (Number(d.totalAmount) || 0) > (Number(d.paidAmount) || 0)
-  );
+      remaining > 0.009
+    );
+  });
   const [selectedDocId, setSelectedDocId] = useState<string>('');
   const [customCustomerName, setCustomCustomerName] = useState('');
   const [customCustomerEmail, setCustomCustomerEmail] = useState('');
@@ -360,6 +366,18 @@ export const StripeEcosystemSuite: React.FC<StripeEcosystemSuiteProps> = ({
     }
 
     const linkedDoc = documents.find((d) => d.id === selectedDocId);
+    if (linkedDoc) {
+      const remainingTTC = Math.max(
+        0,
+        Number(((Number(linkedDoc.totalAmount) || 0) - (Number(linkedDoc.paidAmount) || 0)).toFixed(2))
+      );
+      if (linkedDoc.status === 'paid' || remainingTTC <= 0.009) {
+        onTriggerToast(
+          `Paiement impossible : le document ${linkedDoc.docNumber} est déjà intégralement soldé (reste à verser : 0).`
+        );
+        return;
+      }
+    }
     setIsProcessingAction(true);
     try {
       const res = await fetch('/api/stripe/payment-intents/create', {
@@ -434,6 +452,18 @@ export const StripeEcosystemSuite: React.FC<StripeEcosystemSuiteProps> = ({
       return;
     }
     const linkedDoc = documents.find((d) => d.id === linkDocId);
+    if (linkedDoc) {
+      const remainingTTC = Math.max(
+        0,
+        Number(((Number(linkedDoc.totalAmount) || 0) - (Number(linkedDoc.paidAmount) || 0)).toFixed(2))
+      );
+      if (linkedDoc.status === 'paid' || remainingTTC <= 0.009) {
+        onTriggerToast(
+          `Lien de paiement bloqué : le document ${linkedDoc.docNumber} est déjà soldé (reste à verser : 0).`
+        );
+        return;
+      }
+    }
     setIsProcessingAction(true);
     try {
       const res = await fetch('/api/stripe/payment-links/create', {

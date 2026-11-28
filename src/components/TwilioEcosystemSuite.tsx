@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  BellRing,
   CheckCircle2,
   Clock,
   Copy,
+  ExternalLink,
   FileText,
   Globe,
   Headphones,
@@ -248,12 +251,14 @@ interface TwilioEcosystemSuiteProps {
   senderName: string;
   documents: ExportableDocument[];
   contacts: TwilioContactOption[];
+  initialSubTab?: TwilioSubTab;
   onTriggerToast: (msg: string) => void;
 }
 
 type TwilioSubTab =
   | 'overview'
   | 'messaging_whatsapp'
+  | 'whatsapp_overdue_auto'
   | 'voice_twiml'
   | 'verify_lookup'
   | 'conversations_video_flex'
@@ -292,13 +297,52 @@ export const TwilioEcosystemSuite: React.FC<TwilioEcosystemSuiteProps> = ({
   senderName,
   documents,
   contacts,
+  initialSubTab,
   onTriggerToast,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<TwilioSubTab>('overview');
+  const [activeSubTab, setActiveSubTab] = useState<TwilioSubTab>(initialSubTab || 'overview');
   const [ecosystem, setEcosystem] = useState<TwilioEcosystemState | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Live provider readiness (Stripe, Twilio WhatsApp, Twilio SMS, Email)
+  const [liveProviderStatus, setLiveProviderStatus] = useState<{
+    twilioWhatsappConfigured: boolean;
+    twilioSmsConfigured: boolean;
+    emailProviderConfigured: boolean;
+    stripeConfigured: boolean;
+  }>({
+    twilioWhatsappConfigured: false,
+    twilioSmsConfigured: false,
+    emailProviderConfigured: false,
+    stripeConfigured: false,
+  });
+
+  // Automated WhatsApp Overdue Payment Reminders state
+  const [waAutoEnabled, setWaAutoEnabled] = useState<boolean>(false);
+  const [waAutoThresholdDays, setWaAutoThresholdDays] = useState<number>(7);
+  const [waAutoCooldownDays, setWaAutoCooldownDays] = useState<number>(7);
+  const [waAutoTemplate, setWaAutoTemplate] = useState<string>(
+    '[{companyName}] Bonjour {clientName}, nous vous rappelons que votre facture {docNumber} (projet « {projectName} ») arrivée à échéance le {dueDate} présente un solde impayé de {remainingAmount} ({daysOverdue} jours de retard). Merci de procéder au règlement ou de nous contacter.'
+  );
+  const [waAutoLastRunAt, setWaAutoLastRunAt] = useState<string | null>(null);
+  const [waAutoTotalSent, setWaAutoTotalSent] = useState<number>(0);
+  const [waPhoneOverrides, setWaPhoneOverrides] = useState<Record<string, string>>({});
+  const [waAutoRunResults, setWaAutoRunResults] = useState<
+    Array<{
+      invoiceId: string;
+      docNumber: string;
+      clientName: string;
+      toPhone: string;
+      skippedReason?: string;
+      messageSid?: string;
+      providerLiveDispatched: boolean;
+      deliveryChannelMode: string;
+      directHandoffUrl?: string;
+      providerError?: string;
+    }>
+  >([]);
 
   // 1. Programmable Messaging (SMS / MMS / WhatsApp / SendGrid Email) state
   const [msgChannel, setMsgChannel] = useState<'whatsapp' | 'sms' | 'mms' | 'sendgrid_email'>('whatsapp');
@@ -312,6 +356,8 @@ export const TwilioEcosystemSuite: React.FC<TwilioEcosystemSuiteProps> = ({
     WHATSAPP_CONTENT_TEMPLATES[0].buildBody('Partenaire', companyName)
   );
   const [useAlphaSender, setUseAlphaSender] = useState<boolean>(false);
+  const [lastSendHandoffUrl, setLastSendHandoffUrl] = useState<string | null>(null);
+  const [lastSendDeliveryInfo, setLastSendDeliveryInfo] = useState<string>('');
 
   // 2. Programmable Voice & TwiML IVR state
   const [voiceRecipientName, setVoiceRecipientName] = useState<string>('');
@@ -384,8 +430,163 @@ export const TwilioEcosystemSuite: React.FC<TwilioEcosystemSuiteProps> = ({
   };
 
   useEffect(() => {
+    if (initialSubTab) {
+      setActiveSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
+
+  useEffect(() => {
     void fetchTwilioEcosystem();
+    const fetchLiveAndAuto = async () => {
+      try {
+        const [statusRes, autoRes] = await Promise.all([
+          fetch('/api/integrations/live-status'),
+          fetch(
+            `/api/twilio/whatsapp-overdue-automation?tenantId=${encodeURIComponent(
+              tenantId || 'default_tenant'
+            )}`
+          ),
+        ]);
+        if (statusRes.ok) {
+          const st = await statusRes.json().catch(() => null);
+          if (st?.ok) {
+            setLiveProviderStatus({
+              twilioWhatsappConfigured: Boolean(st.twilioWhatsappConfigured),
+              twilioSmsConfigured: Boolean(st.twilioSmsConfigured),
+              emailProviderConfigured: Boolean(st.emailProviderConfigured),
+              stripeConfigured: Boolean(st.stripeConfigured),
+            });
+          }
+        }
+        if (autoRes.ok) {
+          const au = await autoRes.json().catch(() => null);
+          if (au?.ok && au.config) {
+            setWaAutoEnabled(Boolean(au.config.enabled));
+            setWaAutoThresholdDays(Number(au.config.daysOverdueThreshold) || 0);
+            setWaAutoCooldownDays(Number(au.config.cooldownDays) || 7);
+            if (au.config.template) setWaAutoTemplate(String(au.config.template));
+            setWaAutoLastRunAt(au.config.lastRunAt || null);
+            setWaAutoTotalSent(Number(au.config.totalRemindersSent) || 0);
+          }
+        }
+      } catch {
+        // Non-blocking status check
+      }
+    };
+    void fetchLiveAndAuto();
   }, [tenantId, companyName]);
+
+  // Compute overdue invoices matching the configured WhatsApp automation threshold
+  const overdueReminderTargets = useMemo(() => {
+    const todayMid = new Date();
+    todayMid.setHours(0, 0, 0, 0);
+    return documents
+      .map((doc) => {
+        if (doc.status === 'paid' || doc.status === 'cancelled' || doc.status === 'draft') return null;
+        if (doc.docType === 'quote') return null;
+        const remaining = Math.max(
+          0,
+          Number(((Number(doc.totalAmount) || 0) - (Number(doc.paidAmount) || 0)).toFixed(2))
+        );
+        if (remaining <= 0.009) return null;
+        const dueStr = (doc.dueDate || '').slice(0, 10);
+        if (!dueStr) return null;
+        const dueMid = new Date(`${dueStr}T00:00:00`);
+        if (!Number.isFinite(dueMid.getTime())) return null;
+        const daysOverdue = Math.floor((todayMid.getTime() - dueMid.getTime()) / (1000 * 60 * 60 * 24));
+        if (daysOverdue < waAutoThresholdDays || daysOverdue <= 0) return null;
+
+        const matchedContact = contacts.find(
+          (c) =>
+            c.name.trim().toLowerCase() === (doc.clientName || '').trim().toLowerCase() ||
+            (doc.clientName || '').toLowerCase().includes(c.name.trim().toLowerCase())
+        );
+        const resolvedPhone =
+          waPhoneOverrides[doc.id] !== undefined
+            ? waPhoneOverrides[doc.id]
+            : matchedContact?.phone || '';
+
+        return {
+          invoiceId: doc.id,
+          docNumber: doc.docNumber,
+          clientName: doc.clientName,
+          projectName: doc.projectName,
+          dueDate: dueStr,
+          daysOverdue,
+          remaining,
+          remainingAmountLabel: `${remaining.toLocaleString('fr-FR')} ${doc.currency || 'XOF'}`,
+          toPhone: resolvedPhone,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => b.daysOverdue - a.daysOverdue);
+  }, [documents, contacts, waAutoThresholdDays, waPhoneOverrides]);
+
+  const handleSaveWhatsappAutomationConfig = async (overrideEnabled?: boolean) => {
+    const nextEnabled = overrideEnabled !== undefined ? overrideEnabled : waAutoEnabled;
+    setBusyAction('save_wa_auto');
+    try {
+      const res = await fetch('/api/twilio/whatsapp-overdue-automation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId,
+          enabled: nextEnabled,
+          daysOverdueThreshold: waAutoThresholdDays,
+          cooldownDays: waAutoCooldownDays,
+          template: waAutoTemplate,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        setWaAutoEnabled(Boolean(data.config?.enabled));
+        onTriggerToast(
+          nextEnabled
+            ? `Automatisation des rappels WhatsApp activée (seuil : ${waAutoThresholdDays} j après échéance).`
+            : 'Automatisation des rappels WhatsApp mise en pause.'
+        );
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRunWhatsappOverdueCampaign = async (forceResend = false) => {
+    if (overdueReminderTargets.length === 0) {
+      onTriggerToast('Aucune facture échue ne correspond au seuil configuré.');
+      return;
+    }
+    setBusyAction('run_wa_auto');
+    try {
+      const res = await fetch('/api/twilio/whatsapp-overdue-automation/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tenantId,
+          companyName,
+          senderName,
+          forceResend,
+          targets: overdueReminderTargets,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        if (data.ecosystem) setEcosystem(data.ecosystem);
+        if (Array.isArray(data.results)) setWaAutoRunResults(data.results);
+        if (data.config) {
+          setWaAutoLastRunAt(data.config.lastRunAt || null);
+          setWaAutoTotalSent(Number(data.config.totalRemindersSent) || 0);
+        }
+        onTriggerToast(
+          data.liveCount > 0
+            ? `${data.liveCount} rappel(s) WhatsApp expédié(s) en temps réel via Twilio API.`
+            : `${data.sentCount} rappel(s) WhatsApp préparé(s) — utilisez les boutons « Ouvrir WhatsApp » ci-dessous ou renseignez vos identifiants Twilio serveur.`
+        );
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const copyToClipboard = (text: string, id: string) => {
     try {
@@ -425,10 +626,12 @@ export const TwilioEcosystemSuite: React.FC<TwilioEcosystemSuiteProps> = ({
   const handleSendTwilioMessage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!msgBody.trim()) {
-      onTriggerToast('Veuillez saisir le contenu du message Twilio.');
+      onTriggerToast('Veuillez saisir le contenu du message.');
       return;
     }
     setBusyAction('send_message');
+    setLastSendHandoffUrl(null);
+    setLastSendDeliveryInfo('');
     try {
       const res = await fetch('/api/twilio/messages/send', {
         method: 'POST',
@@ -447,16 +650,33 @@ export const TwilioEcosystemSuite: React.FC<TwilioEcosystemSuiteProps> = ({
           useAlphaSender,
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.ok) {
-          if (data.ecosystem) setEcosystem(data.ecosystem);
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        if (data.ecosystem) setEcosystem(data.ecosystem);
+        if (data.providerLiveDispatched) {
+          setLastSendDeliveryInfo(
+            `Message réel délivré (${data.deliveryChannelMode}) · Réf : ${data.messageRecord?.messageSid}`
+          );
           onTriggerToast(
-            `Message Twilio (${msgChannel.toUpperCase()}) acheminé avec succès — SID : ${
-              data.messageRecord?.messageSid || 'SM_OK'
+            `Message réel (${msgChannel.toUpperCase()}) expédié avec succès — Réf : ${
+              data.messageRecord?.messageSid || 'OK'
             }`
           );
+        } else {
+          if (data.directHandoffUrl) {
+            setLastSendHandoffUrl(data.directHandoffUrl);
+          }
+          setLastSendDeliveryInfo(
+            data.providerError
+              ? `Erreur API (${data.providerError}) — utilisez le bouton d'envoi direct ci-dessous.`
+              : 'Message prêt · Cliquez sur « Ouvrir et envoyer maintenant » pour expédition immédiate (ou configurez vos clés API serveur).'
+          );
+          onTriggerToast(
+            `Message (${msgChannel.toUpperCase()}) préparé : cliquez sur « Ouvrir et envoyer maintenant » pour l’expédier immédiatement.`
+          );
         }
+      } else {
+        onTriggerToast(data?.message || 'Erreur lors de l’envoi du message.');
       }
     } finally {
       setBusyAction(null);
@@ -918,6 +1138,11 @@ export const TwilioEcosystemSuite: React.FC<TwilioEcosystemSuiteProps> = ({
             icon: MessageSquare,
           },
           {
+            id: 'whatsapp_overdue_auto' as TwilioSubTab,
+            label: `Relances Auto WhatsApp (${overdueReminderTargets.length})`,
+            icon: BellRing,
+          },
+          {
             id: 'voice_twiml' as TwilioSubTab,
             label: 'Programmable Voice, TwiML IVR & Conférences',
             icon: PhoneCall,
@@ -1273,10 +1498,29 @@ export const TwilioEcosystemSuite: React.FC<TwilioEcosystemSuiteProps> = ({
               <Send className="w-4 h-4" />
               <span>
                 {busyAction === 'send_message'
-                  ? 'Transmission Twilio en cours...'
-                  : `Expédier via Twilio (${msgChannel.toUpperCase()})`}
+                  ? 'Transmission en cours...'
+                  : `Expédier via ${msgChannel === 'sendgrid_email' ? 'Email (SendGrid / Resend)' : `Twilio (${msgChannel.toUpperCase()})`}`}
               </span>
             </button>
+
+            {lastSendDeliveryInfo && (
+              <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/30 p-3 text-xs space-y-2">
+                <p className="font-medium text-emerald-800 dark:text-emerald-300">
+                  {lastSendDeliveryInfo}
+                </p>
+                {lastSendHandoffUrl && (
+                  <a
+                    href={lastSendHandoffUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Ouvrir et envoyer maintenant ({msgChannel.toUpperCase()})</span>
+                  </a>
+                )}
+              </div>
+            )}
           </form>
 
           {/* Message Logs */}
@@ -1331,6 +1575,268 @@ export const TwilioEcosystemSuite: React.FC<TwilioEcosystemSuiteProps> = ({
                   </div>
                 </div>
               ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          2B. AUTOMATISATION DES RAPPELS DE PAIEMENT WHATSAPP (FACTURES ÉCHUES)
+      ===================================================================== */}
+      {activeSubTab === 'whatsapp_overdue_auto' && (
+        <div data-testid="twilio-whatsapp-overdue-automation" className="space-y-5">
+          {/* Bandeau de connectivité réelle des fournisseurs */}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <BellRing className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>Automatisation des Rappels de Paiement WhatsApp (Factures dépassant l&apos;échéance)</span>
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Déclenchez automatiquement ou en un clic des relances WhatsApp ciblées aux clients présentant des factures impayées au-delà de leur date d&apos;échéance.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold">
+              <span
+                className={
+                  liveProviderStatus.twilioWhatsappConfigured
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }
+              >
+                WhatsApp API : {liveProviderStatus.twilioWhatsappConfigured ? 'Connecté (Live)' : 'Envoi direct / Clés à configurer'}
+              </span>
+              <span className="text-slate-300 dark:text-slate-700">|</span>
+              <span
+                className={
+                  liveProviderStatus.twilioSmsConfigured
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }
+              >
+                SMS API : {liveProviderStatus.twilioSmsConfigured ? 'Connecté (Live)' : 'Envoi direct / Clés à configurer'}
+              </span>
+              <span className="text-slate-300 dark:text-slate-700">|</span>
+              <span
+                className={
+                  liveProviderStatus.emailProviderConfigured
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }
+              >
+                Email API : {liveProviderStatus.emailProviderConfigured ? 'Connecté (Live)' : 'Envoi direct / Clés à configurer'}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            {/* Configuration de la règle d'automatisation */}
+            <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 text-xs">
+              <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div>
+                  <div className="font-bold text-slate-900 dark:text-white text-sm">
+                    Règle de Relance Automatique
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Total envoyé : <strong className="font-mono">{waAutoTotalSent}</strong>
+                    {waAutoLastRunAt && (
+                      <> · Dernière exécution : {new Date(waAutoLastRunAt).toLocaleString('fr-FR')}</>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="twilio-wa-auto-toggle-btn"
+                  onClick={() => void handleSaveWhatsappAutomationConfig(!waAutoEnabled)}
+                  disabled={busyAction === 'save_wa_auto'}
+                  className={`px-3.5 py-2 rounded-lg font-bold text-xs cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                    waAutoEnabled
+                      ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                      : 'bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200'
+                  }`}
+                >
+                  {waAutoEnabled ? 'Automatisation Active' : 'Activer l’automatisation'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Déclencher après retard de
+                  </label>
+                  <select
+                    value={waAutoThresholdDays}
+                    onChange={(e) => setWaAutoThresholdDays(Number(e.target.value) || 0)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+                  >
+                    <option value={1}>Dès J+1 après échéance</option>
+                    <option value={3}>3 jours de retard</option>
+                    <option value={7}>7 jours de retard</option>
+                    <option value={15}>15 jours de retard</option>
+                    <option value={30}>30 jours de retard (&gt; 30j)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Intervalle minimum entre relances
+                  </label>
+                  <select
+                    value={waAutoCooldownDays}
+                    onChange={(e) => setWaAutoCooldownDays(Number(e.target.value) || 7)}
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
+                  >
+                    <option value={3}>Tous les 3 jours</option>
+                    <option value={7}>Toutes les semaines (7 j)</option>
+                    <option value={14}>Toutes les 2 semaines (14 j)</option>
+                    <option value={30}>Tous les mois (30 j)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Modèle du message WhatsApp personnalisé
+                </label>
+                <textarea
+                  rows={5}
+                  value={waAutoTemplate}
+                  onChange={(e) => setWaAutoTemplate(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-3 text-xs leading-relaxed text-slate-900 dark:text-white"
+                />
+                <p className="text-[10px] text-slate-500 mt-1 font-mono">
+                  Variables : {'{companyName}'} {'{clientName}'} {'{docNumber}'} {'{projectName}'} {'{dueDate}'} {'{daysOverdue}'} {'{remainingAmount}'}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => void handleSaveWhatsappAutomationConfig()}
+                  disabled={busyAction === 'save_wa_auto'}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 font-semibold text-slate-800 dark:text-slate-200 cursor-pointer whitespace-nowrap"
+                >
+                  Enregistrer les paramètres
+                </button>
+                <button
+                  type="button"
+                  data-testid="twilio-wa-auto-run-btn"
+                  onClick={() => void handleRunWhatsappOverdueCampaign(false)}
+                  disabled={busyAction === 'run_wa_auto' || overdueReminderTargets.length === 0}
+                  className="flex-1 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>
+                    {busyAction === 'run_wa_auto'
+                      ? 'Exécution en cours...'
+                      : `Relancer ${overdueReminderTargets.length} facture(s) échue(s)`}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Liste des factures échues éligibles + résultats de campagne */}
+            <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Factures Échues Éligibles à la Relance WhatsApp ({overdueReminderTargets.length})
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Vérifiez ou complétez le numéro WhatsApp (format international E.164, ex: +22507...) avant exécution.
+                  </p>
+                </div>
+                {overdueReminderTargets.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRunWhatsappOverdueCampaign(true)}
+                    disabled={busyAction === 'run_wa_auto'}
+                    className="px-3 py-1.5 rounded-lg border border-emerald-500/50 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold hover:bg-emerald-50 dark:hover:bg-emerald-950/40 whitespace-nowrap cursor-pointer"
+                  >
+                    Forcer ré-envoi complet
+                  </button>
+                )}
+              </div>
+
+              {overdueReminderTargets.length === 0 ? (
+                <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/40 dark:bg-emerald-950/20 p-5 text-center text-xs text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="w-5 h-5 mx-auto mb-1.5" />
+                  Aucune facture impayée n&apos;atteint actuellement le seuil de {waAutoThresholdDays} jour(s) de retard.
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+                  {overdueReminderTargets.map((item) => {
+                    const lastRes = waAutoRunResults.find((r) => r.invoiceId === item.invoiceId);
+                    return (
+                      <div
+                        key={item.invoiceId}
+                        className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-bold text-slate-900 dark:text-white">
+                              {item.docNumber}
+                            </span>
+                            <span className="font-semibold text-slate-700 dark:text-slate-300 truncate">
+                              {item.clientName}
+                            </span>
+                            <span className="font-mono font-bold text-rose-600 dark:text-rose-400">
+                              +{item.daysOverdue} j de retard
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                            Échéance : {item.dueDate} · Solde dû : <strong>{item.remainingAmountLabel}</strong>
+                          </div>
+                          {lastRes && (
+                            <div className="text-[11px] font-medium pt-0.5">
+                              {lastRes.skippedReason ? (
+                                <span className="text-amber-600 dark:text-amber-400 inline-flex items-center gap-1">
+                                  <AlertTriangle className="w-3 h-3" />
+                                  {lastRes.skippedReason}
+                                </span>
+                              ) : lastRes.providerLiveDispatched ? (
+                                <span className="text-emerald-600 dark:text-emerald-400">
+                                  Expédié en live ({lastRes.messageSid})
+                                </span>
+                              ) : (
+                                <span className="text-blue-600 dark:text-blue-400">
+                                  Prêt pour envoi direct WhatsApp
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <input
+                            type="text"
+                            value={item.toPhone}
+                            onChange={(e) =>
+                              setWaPhoneOverrides((prev) => ({
+                                ...prev,
+                                [item.invoiceId]: e.target.value,
+                              }))
+                            }
+                            placeholder="+225 07..."
+                            className="w-36 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:text-white"
+                          />
+                          {lastRes?.directHandoffUrl && !lastRes.providerLiveDispatched && (
+                            <a
+                              href={lastRes.directHandoffUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>WhatsApp</span>
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </div>

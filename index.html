@@ -10,6 +10,7 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#0A2558" />
+    <meta http-equiv="Accept-CH" content="Sec-CH-Prefers-Color-Scheme" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -25,6 +26,25 @@
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <script>
       (function () {
+        try {
+          var manualOverride = localStorage.getItem('mep_manual_dark_override') || 'off';
+          var swAutoSync = localStorage.getItem('mep_sw_system_theme_sync');
+          var isAutoSystem = manualOverride === 'off' && swAutoSync !== '0';
+          var resolved = localStorage.getItem('mep_theme') || '';
+          if (isAutoSystem && window.matchMedia) {
+            resolved = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          } else if (!resolved && window.matchMedia) {
+            resolved = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          }
+          if (resolved === 'dark' || resolved === 'midnight') {
+            document.documentElement.classList.add('dark');
+            if (resolved === 'midnight') document.documentElement.classList.add('midnight');
+            document.documentElement.setAttribute('data-theme', resolved);
+          } else if (resolved === 'light') {
+            document.documentElement.classList.remove('dark', 'midnight');
+            document.documentElement.setAttribute('data-theme', 'light');
+          }
+        } catch (e) {}
         try {
           if ('serviceWorker' in navigator) {
             navigator.serviceWorker.getRegistrations().then(function (regs) {

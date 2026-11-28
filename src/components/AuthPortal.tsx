@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   UserPlus,
   LogIn,
@@ -98,6 +98,18 @@ export interface LocalAccountRecord {
   enterpriseISU?: string;
   accountPortalType?: 'enterprise_user' | 'personnel_24_7' | 'client_24_7';
   canAlsoUseClientAccount?: boolean;
+  copunCode?: string; // Code Opération Unique (COPUN) généré automatiquement pour chaque Consultant Opération / Super Consultant Opération
+  assignedCopunCode?: string; // COPUN renseigné par le Super-Admin lors de la création de sa première entreprise (hérité par toutes ses entreprises suivantes)
+  assignedConsultantId?: string;
+  assignedConsultantName?: string;
+  supervisorSuperConsultantId?: string; // Super Consultant Opération chef d'équipe affecté par le MOAS
+  supervisorSuperConsultantName?: string;
+  assignedToTeamAt?: string;
+  assignedToTeamByRole?: string;
+  assignedToTeamByName?: string;
+  promotedToSuperConsultantAt?: string;
+  promotedByRole?: string;
+  promotedByName?: string;
 }
 
 export interface CloudAuthHydrationPayload {
@@ -456,13 +468,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [challengeInput, setChallengeInput] = useState(() => String(((Math.floor(100) % 7) + 2) + 1));
   const [useMathChallenge, setUseMathChallenge] = useState(false);
 
-  // 1. Register Super-Admin / AdGenSys / Client 24/7 Form State
+  // 1. Register Super-Admin / AdGenSys Form State (Clients and Staff accounts are created internally upon Client File / HR creation)
   const [registrationAccountMode, setRegistrationAccountMode] = useState<
-    'super_admin' | 'adgensys' | 'client_24_7'
+    'super_admin' | 'adgensys'
   >('super_admin');
-  const [loginPortalTarget, setLoginPortalTarget] = useState<
-    'enterprise_user' | 'personnel_24_7' | 'client_24_7'
-  >('enterprise_user');
   const [regFullName, setRegFullName] = useState('');
   const [regCountryCode, setRegCountryCode] = useState('CI');
   const [regPhone, setRegPhone] = useState('');
@@ -600,22 +609,14 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     return { terminalType, browserName };
   }, []);
 
-  // Synchronisation automatique bidirectionnelle des comptes avec le Coffre Cloud dès l'ouverture sur n'importe quel navigateur
+  // Synchronisation légère unique à l'ouverture du portail d'authentification (économie de données internet)
+  const hasSyncedDirectoryOnMountRef = useRef<boolean>(false);
   useEffect(() => {
+    if (hasSyncedDirectoryOnMountRef.current) return;
+    hasSyncedDirectoryOnMountRef.current = true;
     let active = true;
     const syncDirectoryWithCloud = async () => {
       try {
-        if (accounts.length > 0) {
-          await fetch('/api/saas/tenant-vault/backup', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Client-Terminal': clientDeviceAndBrowserInfo.terminalType,
-              'X-Client-Browser': clientDeviceAndBrowserInfo.browserName,
-            },
-            body: JSON.stringify({ accounts }),
-          }).catch(() => {});
-        }
         const res = await fetch('/api/saas/tenant-vault/restore', {
           method: 'GET',
           headers: {
@@ -628,20 +629,54 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
           if (Array.isArray(data?.accounts)) {
             setCloudSyncedAccounts(data.accounts as LocalAccountRecord[]);
             setCloudVaultReady(true);
+            try {
+              const pers = data.accounts.filter(
+                (a: any) =>
+                  a &&
+                  (a.accountPortalType === 'personnel_24_7' ||
+                    String(a.id || '').startsWith('pers_acc_'))
+              );
+              if (pers.length > 0) {
+                localStorage.setItem('mep_personal_employee_accounts_v1', JSON.stringify(pers));
+              }
+              const clis = data.accounts.filter(
+                (a: any) =>
+                  a &&
+                  (a.accountPortalType === 'client_24_7' ||
+                    String(a.id || '').startsWith('cli_acc_'))
+              );
+              if (clis.length > 0) {
+                localStorage.setItem('mep_client_portal_accounts_v1', JSON.stringify(clis));
+              }
+            } catch {
+              // ignore storage errors
+            }
+          }
+          if (data?.enterpriseRegistry && typeof data.enterpriseRegistry === 'object') {
+            try {
+              const regRaw = localStorage.getItem('mep_enterprise_registry_v3');
+              const existingReg = regRaw ? JSON.parse(regRaw) : {};
+              const nextReg = {
+                ...(existingReg && typeof existingReg === 'object' ? existingReg : {}),
+                ...data.enterpriseRegistry,
+              };
+              const serialized = JSON.stringify(nextReg);
+              localStorage.setItem('mep_enterprise_registry_v3', serialized);
+              localStorage.setItem('mep_enterprise_registry_permanent_backup', serialized);
+            } catch {
+              // ignore storage errors
+            }
           }
         }
-        // Enregistrement automatique dans les mémoires des serveurs (SaaS et Web) des identités numériques des entreprises existantes
-        await autoBackfillExistingEnterprisesToServerMemories();
       } catch {
         // Mode hors-ligne : bascule transparente sur le cache local
-        void autoBackfillExistingEnterprisesToServerMemories();
       }
     };
-    syncDirectoryWithCloud();
+    void syncDirectoryWithCloud();
     return () => {
       active = false;
     };
-  }, [accounts, clientDeviceAndBrowserInfo]);
+  }, [clientDeviceAndBrowserInfo]);
 
   const effectiveAccountsDirectory = useMemo(() => {
     const map = new Map<string, LocalAccountRecord>();
@@ -861,55 +896,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     const formattedPhone = `${selectedCountry.dialCode} ${sanitizeSecurityInput(regPhone.trim(), 30)}`;
     const cleanEmail = sanitizeSecurityInput(regEmail.trim(), 150).toLowerCase();
     const cleanPhoneDigits = formattedPhone.replace(/[^0-9]/g, '');
-
-    // Si création d'un Compte Client (24h/7j) — même mécanisme que les autres types de comptes
-    if (registrationAccountMode === 'client_24_7') {
-      const generatedClientPwd = generateDefaultPassword('CLI');
-      const newClientAcc: LocalAccountRecord = {
-        id: `cli_acc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        tenantId: 'multi_provider_client_hub',
-        primaryTenantId: 'multi_provider_client_hub',
-        fullName: upperName,
-        phoneDialCode: selectedCountry.dialCode,
-        phoneNumber: formattedPhone,
-        email: cleanEmail,
-        role: 'viewer',
-        functionTitle: 'Compte Client Multi-Prestataires (24h/7j)',
-        department: 'Maître d’Ouvrage / Client Externe',
-        defaultPassword: generatedClientPwd,
-        currentPassword: generatedClientPwd,
-        mustChangePassword: true,
-        isActivated: true,
-        companySetupCompleted: true,
-        accountStatus: 'active',
-        accountPortalType: 'client_24_7',
-        canAlsoUseClientAccount: true,
-        createdAt: new Date().toISOString(),
-        contractTerminated: false,
-      };
-      try {
-        const rawCli = localStorage.getItem('mep_client_portal_accounts_v1');
-        const parsedCli = rawCli ? JSON.parse(rawCli) : [];
-        const nextCli = [
-          newClientAcc,
-          ...(Array.isArray(parsedCli)
-            ? parsedCli.filter((c: any) => (c?.email || '').toLowerCase() !== cleanEmail)
-            : []),
-        ];
-        localStorage.setItem('mep_client_portal_accounts_v1', JSON.stringify(nextCli));
-      } catch {
-        // ignore
-      }
-      resetAuthRateLimit(cleanEmail);
-      onRegisterSuperAdmin(newClientAcc, regChannel);
-      setCreatedDispatch({
-        account: newClientAcc,
-        channel: regChannel,
-        roleResolutionMessage:
-          'Compte Client 24h/7j créé avec succès. Connectez-vous avec votre adresse e-mail et votre mot de passe par défaut pour consulter vos projets auprès de vos entreprises prestataires, imprimer vos documents et solder vos états en ligne.',
-      });
-      return;
-    }
 
     // Vérification du Code AdGenSys
     const codeCheck = validateAdGenSysCode(adGenSysCodeInput);
@@ -1382,10 +1368,17 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     const cleanName = (acc.fullName || '').trim().toLowerCase();
 
     if (acc.accountPortalType === 'client_24_7' || acc.canAlsoUseClientAccount) {
-      // Chercher dans mep_client_portal_accounts_v1 et effectiveAccountsDirectory
-      for (const item of effectiveAccountsDirectory) {
+      // Chercher dans mep_client_portal_accounts_v1, effectiveAccountsDirectory ET le répertoire Cloud retourné par le serveur
+      const clientLookupPool: LocalAccountRecord[] = [
+        ...effectiveAccountsDirectory,
+        ...cloudSyncedAccounts,
+        ...((cloudPayload?.allAccountsDirectory as LocalAccountRecord[]) || []),
+      ];
+      for (const item of clientLookupPool) {
         if (
+          item &&
           item.accountPortalType === 'client_24_7' &&
+          !item.contractTerminated &&
           ((cleanEmail && (item.email || '').trim().toLowerCase() === cleanEmail) ||
             (cleanName && (item.fullName || '').trim().toLowerCase() === cleanName))
         ) {
@@ -1419,16 +1412,23 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               }
             }
           }
-          const legalRaw = localStorage.getItem(`mep_client_legal_profiles_${tId}`);
-          if (legalRaw) {
-            const profiles = JSON.parse(legalRaw);
-            if (Array.isArray(profiles)) {
-              const foundProfile = profiles.some(
-                (c: any) =>
-                  (cleanEmail && (c.email || '').trim().toLowerCase() === cleanEmail) ||
-                  (cleanName && (c.name || '').trim().toLowerCase() === cleanName)
-              );
-              if (foundProfile) matchedInTenant = true;
+          for (const profileKey of [
+            `mep_${tId}_client_profiles`,
+            `mep_client_legal_profiles_${tId}`,
+          ]) {
+            const legalRaw = localStorage.getItem(profileKey);
+            if (legalRaw) {
+              const profiles = JSON.parse(legalRaw);
+              if (Array.isArray(profiles)) {
+                const foundProfile = profiles.some(
+                  (c: any) =>
+                    (cleanEmail && (c.email || '').trim().toLowerCase() === cleanEmail) ||
+                    (cleanName &&
+                      ((c.name || '').trim().toLowerCase() === cleanName ||
+                        (c.displayName || '').trim().toLowerCase() === cleanName))
+                );
+                if (foundProfile) matchedInTenant = true;
+              }
             }
           }
         } catch {
@@ -1716,28 +1716,44 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setIsAuthenticatingCloud(false);
 
     // 2. Détection Automatique Universelle (Utilisateur Entreprise, Compte Personnel 24h/7j par Matricule, ou Compte Client 24h/7j par Email)
-    const cleanDigits = cleanIdentifier.replace(/[^0-9]/g, '');
+    const cleanDigits = cleanIdentifier.replace(/[^0-9]/g, '').replace(/^00+/, '');
     const matchingAccounts = effectiveAccountsDirectory.filter((a) => {
       const emailMatch = (a.email || '').toLowerCase() === cleanIdentifier;
       const matriculeMatch =
         a.employeeMatricule && a.employeeMatricule.toLowerCase() === cleanIdentifier;
       const fullNameMatch =
         a.fullName && a.fullName.trim().toLowerCase() === cleanIdentifier;
-      const phoneDigits = (a.phoneNumber || '').replace(/[^0-9]/g, '');
+      const phoneDigits = (a.phoneNumber || '').replace(/[^0-9]/g, '').replace(/^00+/, '');
+      const fullPhoneDigits = `${a.phoneDialCode || ''}${a.phoneNumber || ''}`
+        .replace(/[^0-9]/g, '')
+        .replace(/^00+/, '');
       const phoneMatch =
         cleanDigits.length >= 7 &&
-        phoneDigits.length >= 7 &&
-        (phoneDigits === cleanDigits || phoneDigits.slice(-8) === cleanDigits.slice(-8));
+        ((phoneDigits.length >= 7 &&
+          (phoneDigits === cleanDigits || phoneDigits.slice(-8) === cleanDigits.slice(-8))) ||
+          (fullPhoneDigits.length >= 7 &&
+            (fullPhoneDigits === cleanDigits ||
+              fullPhoneDigits.slice(-8) === cleanDigits.slice(-8))));
       return emailMatch || matriculeMatch || phoneMatch || fullNameMatch;
     });
 
     const activeMatchingAccounts = matchingAccounts.filter((a) => !a.contractTerminated);
 
+    const checkLocalAccountPassword = (accItem: any): boolean => {
+      const curPwd = String(accItem.currentPassword || accItem.passwordHash || '').trim();
+      const defPwd = String(
+        accItem.defaultPassword || accItem.defaultTemporaryPassword || ''
+      ).trim();
+      return (
+        curPwd === rawPwd ||
+        (Boolean(accItem.mustChangePassword) && defPwd === rawPwd) ||
+        defPwd === rawPwd
+      );
+    };
+
     // Filtrer d'abord ceux dont le mot de passe correspond exactement (permet de distinguer automatiquement Compte Personnel, Compte Client et Utilisateur Entreprise)
-    const passwordMatchingAccounts = activeMatchingAccounts.filter(
-      (a) =>
-        a.currentPassword === rawPwd ||
-        (a.mustChangePassword && a.defaultPassword === rawPwd)
+    const passwordMatchingAccounts = activeMatchingAccounts.filter((a) =>
+      checkLocalAccountPassword(a)
     );
 
     // Si l'utilisateur a saisi son Matricule RH, prioriser son Compte Personnel 24h/7j s'il existe
@@ -1799,9 +1815,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       return;
     }
 
-    const passwordMatches =
-      found.currentPassword === rawPwd ||
-      (found.mustChangePassword && found.defaultPassword === rawPwd);
+    const passwordMatches = checkLocalAccountPassword(found);
 
     if (!passwordMatches) {
       const fail = recordAuthFailure(cleanIdentifier, 'Mot de passe erroné');
@@ -1917,24 +1931,42 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
 
     try {
-      for (const k of ['mep_personal_employee_accounts_v1', 'mep_client_portal_accounts_v1']) {
+      const updatedMatriculeLower = (updated.employeeMatricule || '').trim().toLowerCase();
+      const updatedEmailLower = (updated.email || '').trim().toLowerCase();
+      for (const k of [
+        'mep_accounts',
+        'mep_accounts_backup_v1',
+        'mep_personal_employee_accounts_v1',
+        'mep_client_portal_accounts_v1',
+      ]) {
         const raw = localStorage.getItem(k);
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
-            const nextList = parsed.map((item: any) =>
-              item &&
-              (item.id === updated.id ||
-                (updated.employeeMatricule &&
-                  item.employeeMatricule &&
-                  item.employeeMatricule.toLowerCase() ===
-                    updated.employeeMatricule.toLowerCase()) ||
-                (updated.email &&
-                  item.email &&
-                  item.email.toLowerCase() === updated.email.toLowerCase()))
-                ? { ...item, ...updated, currentPassword: cleanNew, mustChangePassword: false }
-                : item
-            );
+            const nextList = parsed.map((item: any) => {
+              if (!item) return item;
+              const idMatch = item.id === updated.id;
+              const matMatch =
+                Boolean(updatedMatriculeLower) &&
+                Boolean(item.employeeMatricule) &&
+                String(item.employeeMatricule).trim().toLowerCase() === updatedMatriculeLower;
+              const mailMatch =
+                Boolean(updatedEmailLower) &&
+                Boolean(item.email) &&
+                String(item.email).trim().toLowerCase() === updatedEmailLower &&
+                (!updated.accountPortalType ||
+                  !item.accountPortalType ||
+                  item.accountPortalType === updated.accountPortalType);
+              return idMatch || matMatch || mailMatch
+                ? {
+                    ...item,
+                    currentPassword: cleanNew,
+                    mustChangePassword: false,
+                    isActivated: true,
+                    accountStatus: 'active',
+                  }
+                : item;
+            });
             localStorage.setItem(k, JSON.stringify(nextList));
           }
         }
@@ -2025,6 +2057,27 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
 
     const localOk = onResetPassword(cleanIdentifier, cleanNewPwd);
+    try {
+      for (const k of ['mep_client_portal_accounts_v1', 'mep_personal_employee_accounts_v1']) {
+        const raw = localStorage.getItem(k);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            const nextList = parsed.map((item: any) =>
+              item &&
+              ((item.email || '').toLowerCase() === cleanIdentifier ||
+                (item.employeeMatricule &&
+                  item.employeeMatricule.toLowerCase() === cleanIdentifier))
+                ? { ...item, currentPassword: cleanNewPwd, mustChangePassword: false, isActivated: true }
+                : item
+            );
+            localStorage.setItem(k, JSON.stringify(nextList));
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
     if (cloudUpdated || localOk) {
       setForgotMessage({
         type: 'success',
@@ -2051,30 +2104,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         {/* Brand Identity */}
         <div className="flex flex-col items-center text-center">
           <MyEasyProjectLogo size="xl" />
-        </div>
-
-        {/* Universal Multi-Terminal & Multi-Browser Cloud Recognition Banner (Masqué visuellement, fonction opérationnelle) */}
-        <div className="hidden" aria-hidden="true">
-          <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-medium">
-            {clientDeviceAndBrowserInfo.terminalType === 'Smartphone' ? (
-              <Smartphone className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-            ) : clientDeviceAndBrowserInfo.terminalType === 'Tablette' ? (
-              <Tablet className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-            ) : (
-              <Monitor className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-            )}
-            <span>
-              Terminal détecté :{' '}
-              <strong className="text-slate-900 dark:text-white">
-                {clientDeviceAndBrowserInfo.terminalType}
-              </strong>{' '}
-              · {clientDeviceAndBrowserInfo.browserName}
-            </span>
-          </div>
-          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-            <Globe className="w-3.5 h-3.5 shrink-0" />
-            <span>{cloudVaultReady ? 'Cloud Universel Actif' : 'Synchronisé'}</span>
-          </span>
         </div>
 
         {/* Inactivity Lock Notice */}
@@ -2344,56 +2373,33 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     </div>
                   </div>
 
-                  {/* Accusé de réception du serveur temps réel & notification du message reçu */}
-                  <div className="p-3.5 rounded-xl bg-slate-900 text-white border border-emerald-500/60 space-y-2.5 shadow-sm">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-[10.5px] font-extrabold text-emerald-400 uppercase tracking-wider">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                        <span>
-                          {pendingLoginOtpVerification.otpResult.channel === 'whatsapp'
-                            ? 'Serveur WhatsApp Cloud API'
-                            : pendingLoginOtpVerification.otpResult.channel === 'sms'
-                            ? 'Serveur SMS SMPP Direct'
-                            : 'Serveur E-mail SMTP TLS'}
-                        </span>
-                      </span>
-                      <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-[10px] text-cyan-300">
-                        {pendingLoginOtpVerification.otpResult.latencyMs} ms ·{' '}
-                        {pendingLoginOtpVerification.otpResult.providerReceiptId}
-                      </span>
-                    </div>
-
-                    <p className="text-[11px] text-slate-300 leading-relaxed">
-                      Code OTP envoyé automatiquement et instantanément vers{' '}
-                      <strong className="text-white font-mono">
-                        {pendingLoginOtpVerification.otpResult.destination ||
-                          pendingLoginOtpVerification.otpResult.maskedDestination}
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                      Code envoyé par{' '}
+                      <strong className="uppercase">{pendingLoginOtpVerification.otpResult.channel}</strong>{' '}
+                      vers{' '}
+                      <strong className="text-slate-900 dark:text-white font-mono">
+                        {pendingLoginOtpVerification.otpResult.maskedDestination}
                       </strong>
-                      . Veuillez renseigner ci-dessous le code tel que reçu :
+                      .
                     </p>
-
-                    <div className="p-2.5 rounded-lg bg-emerald-950/90 border border-emerald-500/50 flex items-center justify-between gap-2">
-                      <div className="text-[11px] font-mono text-emerald-200">
-                        Notification délivrée sur votre compte {pendingLoginOtpVerification.otpResult.channel.toUpperCase()} ({pendingLoginOtpVerification.otpResult.maskedDestination}) — Code confidentiel masqué sur cet écran.
-                      </div>
-                      <button
-                        type="button"
-                        disabled={isSendingLoginOtp}
-                        onClick={() =>
-                          void triggerAutomaticLoginOtpStep(
-                            pendingLoginOtpVerification.account,
-                            pendingLoginOtpVerification.cloudPayload,
-                            pendingLoginOtpVerification.otpResult.channel
-                          )
-                        }
-                        className="text-[10.5px] font-mono text-cyan-300 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
-                      >
-                        <RefreshCw
-                          className={`w-3 h-3 ${isSendingLoginOtp ? 'animate-spin' : ''}`}
-                        />
-                        <span>Renvoyer OTP</span>
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      disabled={isSendingLoginOtp}
+                      onClick={() =>
+                        void triggerAutomaticLoginOtpStep(
+                          pendingLoginOtpVerification.account,
+                          pendingLoginOtpVerification.cloudPayload,
+                          pendingLoginOtpVerification.otpResult.channel
+                        )
+                      }
+                      className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${isSendingLoginOtp ? 'animate-spin' : ''}`}
+                      />
+                      <span>Renvoyer</span>
+                    </button>
                   </div>
 
                   <div>
@@ -2536,13 +2542,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
                     {/* Panneau de Verrouillage Mono-Terminal & Approbation Sécurisée de Déconnexion à Distance */}
                     {terminalConflictState && (
-                      <div className="p-3.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border-2 border-indigo-500 dark:border-indigo-500/80 text-xs space-y-2.5 shadow-sm">
+                      <div className="p-3.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-300 dark:border-indigo-700 text-xs space-y-2.5 shadow-2xs">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-extrabold uppercase tracking-wider text-indigo-900 dark:text-indigo-200 text-[11px]">
-                            Session Active Détectée sur un Autre Terminal
+                          <span className="font-bold text-indigo-900 dark:text-indigo-200 text-xs">
+                            Session active sur un autre terminal
                           </span>
-                          <span className="px-2 py-0.5 rounded bg-rose-600 text-white font-mono font-bold text-[10px] animate-pulse">
-                            1 Terminal Max
+                          <span className="px-2 py-0.5 rounded bg-rose-600 text-white font-mono font-bold text-[10px]">
+                            Session unique
                           </span>
                         </div>
                         <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 space-y-1 text-[11px]">
@@ -2553,17 +2559,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             </strong>
                           </div>
                           <div className="flex justify-between">
-                            <span className="text-slate-500">1er Terminal actif :</span>
+                            <span className="text-slate-500">Terminal actif :</span>
                             <strong className="font-mono text-indigo-700 dark:text-indigo-300">
                               {terminalConflictState.existingLock.terminalLabel}
                             </strong>
-                          </div>
-                          <div className="flex justify-between">
-                            <span className="text-slate-500">ID Terminal / IP :</span>
-                            <span className="font-mono text-slate-700 dark:text-slate-300">
-                              {terminalConflictState.existingLock.terminalId} ·{' '}
-                              {terminalConflictState.existingLock.ipAddress}
-                            </span>
                           </div>
                           <div className="flex justify-between">
                             <span className="text-slate-500">Ouvert depuis :</span>
@@ -2585,20 +2584,20 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                 remoteOtpChannel
                               )
                             }
-                            className="w-full py-2.5 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-extrabold text-xs flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
+                            className="w-full py-2.5 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs cursor-pointer transition-colors"
                           >
                             <ShieldCheck className="w-4 h-4" />
                             <span>
-                              Demander l&apos;approbation sécurisée (Mot de passe + OTP) pour déconnecter le 1er terminal
+                              Déconnecter l&apos;autre session (validation requise)
                             </span>
                           </button>
                         ) : (
-                          <div className="p-3 rounded-xl bg-slate-900 text-white border border-rose-500/60 space-y-3">
+                          <div className="p-3 rounded-xl bg-slate-900 text-white border border-slate-700 space-y-3">
                             <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
                               <div className="flex items-center gap-1.5">
                                 <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-                                <span className="font-extrabold uppercase tracking-wider text-[10.5px] text-emerald-300">
-                                  Approbation Anti-Intrusion &amp; Anti-Robot (Triple Verrou)
+                                <span className="font-bold text-xs text-slate-100">
+                                  Vérification de sécurité requise
                                 </span>
                               </div>
                               <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-[10px] text-amber-300">
@@ -2611,10 +2610,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                 /{remoteDisconnectChallenge.maxAttempts}
                               </span>
                             </div>
-
-                            <p className="text-[10.5px] text-slate-300 leading-relaxed">
-                              Pour éviter qu&apos;un tiers non autorisé ou un robot malveillant ne déconnecte un utilisateur agréé à distance, veuillez valider votre identité via les 3 verrous ci-dessous :
-                            </p>
 
                             {/* Sélecteur de canal d'envoi OTP */}
                             <div className="space-y-1">
@@ -2652,42 +2647,25 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                               </div>
                             </div>
 
-                            {/* Notification temps réel de message OTP envoyé au destinataire (sans jamais afficher le code OTP sur le terminal demandeur) */}
-                            <div className="p-2.5 rounded-lg bg-emerald-950/80 border border-emerald-500/50 space-y-1.5">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-[10px] font-bold text-emerald-300">
-                                  {remoteOtpDispatchedNotice ||
-                                    `Notification OTP transmise vers ${remoteDisconnectChallenge.maskedDestination}`}
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void startRemoteDisconnectApprovalFlow(
-                                      terminalConflictState.account,
-                                      terminalConflictState.existingLock,
-                                      remoteOtpChannel
-                                    )
-                                  }
-                                  className="text-[10px] font-mono text-cyan-300 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
-                                >
-                                  <RefreshCw className="w-3 h-3" />
-                                  <span>Renvoyer OTP</span>
-                                </button>
-                              </div>
-                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-emerald-800/70">
-                                <div className="text-[10px] font-mono text-emerald-200">
-                                  Protection Anti-Intrusion Active : Le code OTP à 6 chiffres n&apos;est jamais affiché sur cet appareil. Consultez votre compte{' '}
-                                  <strong className="text-white uppercase">
-                                    {remoteOtpChannel}
-                                  </strong>{' '}
-                                  ({remoteDisconnectChallenge.maskedDestination}) ou votre session active.
-                                </div>
-                                {remoteOtpServerReceipt && (
-                                  <span className="text-[9.5px] font-mono text-emerald-300/90">
-                                    Serveur OK · {remoteOtpServerReceipt.providerReceiptId}
-                                  </span>
-                                )}
-                              </div>
+                            <div className="p-2.5 rounded-lg bg-emerald-950/70 border border-emerald-500/40 flex items-center justify-between gap-2">
+                              <span className="text-[10.5px] font-medium text-emerald-200">
+                                {remoteOtpDispatchedNotice ||
+                                  `Code OTP transmis sur ${remoteDisconnectChallenge.maskedDestination}`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void startRemoteDisconnectApprovalFlow(
+                                    terminalConflictState.account,
+                                    terminalConflictState.existingLock,
+                                    remoteOtpChannel
+                                  )
+                                }
+                                className="text-[10px] font-mono text-cyan-300 hover:underline flex items-center gap-1 cursor-pointer shrink-0"
+                              >
+                                <RefreshCw className="w-3 h-3" />
+                                <span>Renvoyer OTP</span>
+                              </button>
                             </div>
 
                             {/* Champ piège Honeypot invisible contre les robots malveillants */}
@@ -2820,44 +2798,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       </div>
                     )}
 
-                    {/* Masqué conformément à la directive utilisateur */}
-                    <div
-                      className="hidden"
-                      aria-hidden="true"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-[10.5px] font-bold text-slate-700 dark:text-slate-300">
-                          Envoi automatique &amp; instantané du code OTP par :
-                        </span>
-                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping" />
-                          Serveurs temps réel actifs
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {(
-                          [
-                            { id: 'whatsapp', label: 'WhatsApp' },
-                            { id: 'sms', label: 'SMS Mobile' },
-                            { id: 'email', label: 'E-mail' },
-                          ] as const
-                        ).map((ch) => (
-                          <button
-                            key={ch.id}
-                            type="button"
-                            onClick={() => setLoginPreferredOtpChannel(ch.id)}
-                            className={`py-1.5 px-2 rounded-md font-bold text-[10.5px] border cursor-pointer transition ${
-                              loginPreferredOtpChannel === ch.id
-                                ? 'bg-blue-600 border-blue-500 text-white shadow-xs'
-                                : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                            }`}
-                          >
-                            {ch.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
                     <button
                       type="submit"
                       disabled={isAuthenticatingCloud || isSendingLoginOtp}
@@ -2870,19 +2810,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                           : 'Se connecter à mon espace privé'}
                       </span>
                     </button>
-
-                    <div
-                      className="hidden"
-                      aria-hidden="true"
-                    >
-                      <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                      <div>
-                        <span className="font-bold text-slate-900 dark:text-white">
-                          Souveraineté des Données d&apos;Entreprise (Authentification Interne Exclusive My Easy Project) :
-                        </span>{' '}
-                        La connexion via Google est désactivée afin de garantir l&apos;isolation cryptographique et la souveraineté intégrale des données de votre entreprise.
-                      </div>
-                    </div>
                   </form>
                 </div>
               ) : (
@@ -2984,36 +2911,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
               {!createdDispatch ? (
                 <form onSubmit={handleFinalizeCreation} className="space-y-4 text-xs">
-                  <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                    <button
-                      type="button"
-                      onClick={() => setRegistrationAccountMode('super_admin')}
-                      className={`py-2 px-2.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
-                        registrationAccountMode !== 'client_24_7'
-                          ? 'bg-blue-600 text-white shadow-2xs'
-                          : 'text-slate-600 dark:text-slate-400'
-                      }`}
-                    >
-                      Entreprise Prestataire / Système
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRegistrationAccountMode('client_24_7')}
-                      className={`py-2 px-2.5 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
-                        registrationAccountMode === 'client_24_7'
-                          ? 'bg-indigo-600 text-white shadow-2xs'
-                          : 'text-slate-600 dark:text-slate-400'
-                      }`}
-                    >
-                      Compte Client (24h/7j)
-                    </button>
-                  </div>
 
                   <div>
                     <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                      {registrationAccountMode === 'client_24_7'
-                        ? 'Nom complet ou Raison Sociale du Client'
-                        : 'Nom complet'}
+                      Nom complet
                     </label>
                     <input
                       type="text"

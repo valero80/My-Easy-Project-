@@ -1378,17 +1378,16 @@ export const ZeroTrustSecurityAndIntrusionCenter: React.FC<
                   </div>
                   <p className="text-slate-300">{activeSelectedSecurityEvent.details}</p>
                   <p className="text-[10px] text-slate-400">
-                    <strong>Action WAF :</strong> Requête neutralisée en amont · Isolation du tenant{' '}
-                    <code className="font-mono">{tenantId}</code> préservée à 100%.
+                    <strong>Statut :</strong> Requête neutralisée et journalisée.
                   </p>
                 </div>
               ) : (
                 <div className="space-y-1 text-[11px]">
                   <div className="font-bold text-emerald-300">
-                    Périmètre Zero-Trust 100% Intègre ({totalRecords} enregistrements protégés)
+                    Protection active ({totalRecords} enregistrements suivis)
                   </div>
                   <p className="text-slate-400 text-[10px]">
-                    Sceau cryptographique actif : <code className="font-mono text-cyan-300">{workspaceSeal}</code>. Cliquez sur « Lancer un Audit d&apos;Intégrité » ou inspectez un événement pour voir l&apos;analyse forensique.
+                    Sélectionnez un événement du journal ou lancez un contrôle d&apos;intégrité.
                   </p>
                 </div>
               )}

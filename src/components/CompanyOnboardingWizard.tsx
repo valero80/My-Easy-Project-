@@ -20,6 +20,11 @@ import {
   computeVirtualHostDomain,
   detectClientTerminalMetadata,
 } from '../utils/serverMemorySync';
+import {
+  normalizeCopunCode,
+  validateCopunOnServer,
+  attributeEnterpriseToCopunOnServer,
+} from '../utils/copunService';
 
 export type ProviderEntityType = 'personne_morale' | 'personne_physique';
 
@@ -71,6 +76,15 @@ export interface EnterpriseDetails {
   subscribedPlanName?: string;
   subscribedBillingCycle?: 'monthly' | 'quarterly' | 'annual';
   subscribedAt?: string;
+  // Attribution Consultant Opération / Super Consultant Opération via Code Opération Unique (COPUN)
+  attributedCopunCode?: string;
+  attributedConsultantId?: string;
+  attributedConsultantName?: string;
+  copunAttributedAt?: string;
+  unattributedNoCopun?: boolean;
+  superAdminAccountId?: string;
+  superAdminEmail?: string;
+  superAdminFullName?: string;
 }
 
 interface CompanyOnboardingWizardProps {
@@ -85,57 +99,125 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
   superAdmin,
   onCompleteOnboarding,
 }) => {
-  // Service Provider (Prestataire de Services) Creation Fields
+  // Service Provider (Prestataire de Services) Creation Fields — toutes les cases démarrent vierges
   const [providerEntityType, setProviderEntityType] = useState<ProviderEntityType>('personne_morale');
-  const [legalForm, setLegalForm] = useState('SARL (Société à Responsabilité Limitée)');
+  const [legalForm, setLegalForm] = useState('');
   const [companyName, setCompanyName] = useState('');
-  const [countryCode, setCountryCode] = useState('CI');
+  const [countryCode, setCountryCode] = useState('');
   const [phoneLocal, setPhoneLocal] = useState('');
   const [postalBox, setPostalBox] = useState('');
   const [emailBox, setEmailBox] = useState('');
-  const [sector, setSector] = useState(BUSINESS_SECTORS[0]);
+  const [sector, setSector] = useState('');
   const [taxId, setTaxId] = useState('');
   const [registrationNumber, setRegistrationNumber] = useState('');
   const [headquartersAddress, setHeadquartersAddress] = useState('');
   const [website, setWebsite] = useState('');
   const [shareCapital, setShareCapital] = useState('');
+  // Code Opération Unique (COPUN) facultatif fourni par le Consultant Opération — vierge au démarrage
+  const [copunInput, setCopunInput] = useState('');
+  const [copunCheckStatus, setCopunCheckStatus] = useState<
+    'idle' | 'checking' | 'valid' | 'invalid'
+  >('idle');
+  const [verifiedConsultant, setVerifiedConsultant] = useState<{
+    copunCode: string;
+    consultantId: string;
+    consultantName: string;
+  } | null>(null);
+  const [copunErrorMsg, setCopunErrorMsg] = useState('');
 
-  const selectedCountry =
-    WORLD_COUNTRIES.find((c) => c.code === countryCode) || WORLD_COUNTRIES[0];
+  const handleVerifyCopunCode = async (rawCode?: string) => {
+    const clean = normalizeCopunCode(rawCode !== undefined ? rawCode : copunInput);
+    if (!clean) {
+      setCopunCheckStatus('idle');
+      setVerifiedConsultant(null);
+      setCopunErrorMsg('');
+      return null;
+    }
+    setCopunCheckStatus('checking');
+    setCopunErrorMsg('');
+    const result = await validateCopunOnServer(clean);
+    if (result.ok && result.valid && result.copunCode) {
+      const matched = {
+        copunCode: result.copunCode,
+        consultantId: result.consultantId || '',
+        consultantName: result.consultantName || 'Consultant Opération',
+      };
+      setVerifiedConsultant(matched);
+      setCopunCheckStatus('valid');
+      setCopunErrorMsg('');
+      return matched;
+    }
+    setVerifiedConsultant(null);
+    setCopunCheckStatus('invalid');
+    setCopunErrorMsg(
+      result.message || `Le code COPUN « ${clean} » n'est rattaché à aucun Consultant Opération.`
+    );
+    return null;
+  };
 
-  const generatedIsuPreview = generateEnterpriseISU(superAdmin.tenantId, selectedCountry.code);
+  const selectedCountry = countryCode
+    ? WORLD_COUNTRIES.find((c) => c.code === countryCode) || null
+    : null;
+
+  const generatedIsuPreview = selectedCountry
+    ? generateEnterpriseISU(superAdmin.tenantId, selectedCountry.code)
+    : 'En attente du pays';
 
   // En cas de personne physique (prestataire individuel), aucune information à renseigner n'est obligatoire
   const isMandatory = providerEntityType === 'personne_morale';
 
-  const handleFinalizeEnterprise = (e: React.FormEvent) => {
+  const handleFinalizeEnterprise = async (e: React.FormEvent) => {
     e.preventDefault();
 
     if (isMandatory) {
-      if (!companyName.trim() || !phoneLocal.trim() || !emailBox.trim()) return;
+      if (
+        !companyName.trim() ||
+        !legalForm.trim() ||
+        !countryCode.trim() ||
+        !phoneLocal.trim() ||
+        !postalBox.trim() ||
+        !emailBox.trim() ||
+        !sector.trim() ||
+        !registrationNumber.trim() ||
+        !taxId.trim() ||
+        !headquartersAddress.trim()
+      ) {
+        return;
+      }
     }
 
+    // Si le Super-Admin a renseigné un COPUN, le valider impérativement avant création
+    let resolvedCopun = verifiedConsultant;
+    const cleanTypedCopun = normalizeCopunCode(copunInput);
+    if (cleanTypedCopun && (!resolvedCopun || resolvedCopun.copunCode !== cleanTypedCopun)) {
+      resolvedCopun = await handleVerifyCopunCode(cleanTypedCopun);
+      if (!resolvedCopun) {
+        return;
+      }
+    }
+
+    const effectiveCountry = selectedCountry || WORLD_COUNTRIES[0];
     const finalCompanyName = companyName.trim()
       ? companyName.trim().toUpperCase()
       : superAdmin.fullName.toUpperCase();
 
     const finalPhone = phoneLocal.trim()
-      ? `${selectedCountry.dialCode} ${phoneLocal.trim()}`
-      : superAdmin.phoneNumber || `${selectedCountry.dialCode}`;
+      ? `${effectiveCountry.dialCode} ${phoneLocal.trim()}`
+      : superAdmin.phoneNumber || `${effectiveCountry.dialCode}`;
 
     const finalEmail = emailBox.trim() ? emailBox.trim().toLowerCase() : superAdmin.email;
 
     const nowIso = new Date().toISOString();
-    const generatedIsu = generateEnterpriseISU(superAdmin.tenantId, selectedCountry.code);
+    const generatedIsu = generateEnterpriseISU(superAdmin.tenantId, effectiveCountry.code);
     const details: EnterpriseDetails = {
       tenantId: superAdmin.tenantId,
       isu: generatedIsu,
       providerEntityType,
       legalForm: legalForm || (providerEntityType === 'personne_physique' ? 'Prestataire Individuel' : 'SARL'),
       companyName: finalCompanyName,
-      countryCode: selectedCountry.code,
-      countryName: selectedCountry.name,
-      dialCode: selectedCountry.dialCode,
+      countryCode: effectiveCountry.code,
+      countryName: effectiveCountry.name,
+      dialCode: effectiveCountry.dialCode,
       phoneNumber: finalPhone,
       postalBox: postalBox.trim(),
       emailBox: finalEmail,
@@ -148,12 +230,26 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
         providerEntityType === 'personne_morale'
           ? shareCapital.trim()
           : 'N/A (Personne Physique)',
-      currency: selectedCountry.currency,
+      currency: effectiveCountry.currency,
       lastActivityAt: nowIso,
       trialStartedAt: nowIso,
       trialDaysTotal: 28,
       gracePrintOnlyDays: 2,
       subscriptionStatus: 'trial_active',
+      superAdminAccountId: superAdmin.id,
+      superAdminEmail: superAdmin.email,
+      superAdminFullName: superAdmin.fullName,
+      ...(resolvedCopun
+        ? {
+            attributedCopunCode: resolvedCopun.copunCode,
+            attributedConsultantId: resolvedCopun.consultantId,
+            attributedConsultantName: resolvedCopun.consultantName,
+            copunAttributedAt: nowIso,
+            unattributedNoCopun: false,
+          }
+        : {
+            unattributedNoCopun: true,
+          }),
     };
 
     try {
@@ -174,19 +270,41 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
       // ignore storage errors
     }
 
+    // Attribution immédiate côté serveur au Consultant Opération propriétaire du COPUN
+    if (resolvedCopun) {
+      void attributeEnterpriseToCopunOnServer({
+        copunCode: resolvedCopun.copunCode,
+        tenantId: superAdmin.tenantId,
+        companyName: finalCompanyName,
+        enterpriseIsu: generatedIsu,
+        superAdminAccountId: superAdmin.id,
+        superAdminEmail: superAdmin.email,
+        superAdminName: superAdmin.fullName,
+      });
+    }
+
     // Enregistrement immédiat de l'identité numérique de la nouvelle entreprise prestataire
     // dans les mémoires des serveurs SaaS et Web depuis ce terminal connecté à Internet
     void registerEnterpriseDigitalIdentityInServers(
       {
         ...details,
-        country: selectedCountry.name,
+        country: effectiveCountry.name,
         email: finalEmail,
         phone: finalPhone,
         rcNumber: registrationNumber.trim(),
         nifNumber: taxId.trim(),
         createdAt: nowIso,
       },
-      superAdmin,
+      {
+        ...superAdmin,
+        ...(resolvedCopun
+          ? {
+              assignedCopunCode: resolvedCopun.copunCode,
+              assignedConsultantId: resolvedCopun.consultantId,
+              assignedConsultantName: resolvedCopun.consultantName,
+            }
+          : {}),
+      },
       'creation_onboarding_terminal'
     );
 
@@ -205,7 +323,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
                 Administrateur : <span className="font-bold uppercase text-slate-900 dark:text-white">{superAdmin.fullName}</span>
               </div>
               <h1 className="text-lg font-bold text-slate-900 dark:text-white font-display">
-                Configuration de l&apos;Entreprise Prestataire (Morale ou Physique)
+                Configuration de l&apos;entreprise
               </h1>
             </div>
           </div>
@@ -213,27 +331,14 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
           <div className="flex flex-wrap items-center gap-2 text-xs font-semibold shrink-0">
             <span
               className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 font-mono text-slate-800 dark:text-slate-200"
-              title="Identifiant Système Unique (ISU) généré automatiquement par le système pour votre entreprise"
+              title="Identifiant Système Unique de l'entreprise"
             >
               ISU : <strong>{generatedIsuPreview}</strong>
             </span>
             <span className="px-3.5 py-1.5 rounded-lg bg-[#0F294A] text-white flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-emerald-400" />
-              <span>Essai Gratuit 28 Jours Inclus</span>
+              <span>Essai gratuit 28 jours</span>
             </span>
-          </div>
-        </div>
-
-        {/* Automatic 28-Day Free Trial + 02-Day Print-Only Grace Notice + Dual-Server Digital Identity Registration */}
-        <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 p-4 flex items-start gap-3 text-xs">
-          <Info className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
-          <div className="space-y-1.5 text-slate-700 dark:text-slate-200">
-            <p className="font-bold text-indigo-950 dark:text-indigo-200">
-              Enregistrement Automatique de l&apos;Identité Numérique aux Mémoires des Serveurs (SaaS &amp; Web) &amp; Essai Gratuit 28 Jours (<span className="font-mono">{generatedIsuPreview}</span>)
-            </p>
-            <p className="leading-relaxed">
-              Dès la création de votre entreprise prestataire depuis ce terminal connecté à Internet (<strong>{detectClientTerminalMetadata('creation_onboarding_terminal').terminalType} · {detectClientTerminalMetadata('creation_onboarding_terminal').browserName}</strong>), son <strong>Identité Numérique souveraine</strong> (ISU : <strong className="font-mono">{generatedIsuPreview}</strong> · Empreinte <strong className="font-mono">{computeDigitalIdentityFingerprint(superAdmin.tenantId, generatedIsuPreview, companyName || superAdmin.fullName).slice(0, 24)}...</strong> · Domaine <strong className="font-mono">{computeVirtualHostDomain(companyName || superAdmin.fullName, selectedCountry.code)}</strong>) est enregistrée instantanément dans les mémoires du <strong>Serveur SaaS</strong> et du <strong>Serveur Web</strong> afin d&apos;assurer sa prise en charge complète.
-            </p>
           </div>
         </div>
 
@@ -242,6 +347,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
         =================================================================== */}
         <form
           onSubmit={handleFinalizeEnterprise}
+          autoComplete="off"
           className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 space-y-6 text-xs"
         >
           <div className="flex items-center gap-2.5 border-b border-slate-100 dark:border-slate-800 pb-4">
@@ -263,7 +369,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
                 type="button"
                 onClick={() => {
                   setProviderEntityType('personne_morale');
-                  setLegalForm('SARL (Société à Responsabilité Limitée)');
+                  setLegalForm('');
                 }}
                 className={`p-4 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-3 ${
                   providerEntityType === 'personne_morale'
@@ -286,7 +392,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
                 type="button"
                 onClick={() => {
                   setProviderEntityType('personne_physique');
-                  setLegalForm('Prestataire Indépendant / Entreprise Individuelle');
+                  setLegalForm('');
                 }}
                 className={`p-4 rounded-xl border text-left transition-all cursor-pointer flex items-start gap-3 ${
                   providerEntityType === 'personne_physique'
@@ -330,6 +436,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
               </label>
               <input
                 type="text"
+                autoComplete="off"
                 required={isMandatory}
                 value={companyName}
                 onChange={(e) => setCompanyName(e.target.value.toUpperCase())}
@@ -348,10 +455,12 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
               </label>
               {providerEntityType === 'personne_morale' ? (
                 <select
+                  required={isMandatory}
                   value={legalForm}
                   onChange={(e) => setLegalForm(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 text-slate-900 dark:text-white"
                 >
+                  <option value="">-- Sélectionnez une forme juridique --</option>
                   <option value="SARL">SARL / SUARL</option>
                   <option value="SAS / SASU">SAS / SASU</option>
                   <option value="SA">SA (Société Anonyme)</option>
@@ -364,6 +473,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
                   onChange={(e) => setLegalForm(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 text-slate-900 dark:text-white"
                 >
+                  <option value="">-- Sélectionnez un statut individuel (Facultatif) --</option>
                   <option value="Prestataire Indépendant / Entreprise Individuelle">
                     Prestataire Indépendant / Entreprise Individuelle (EI)
                   </option>
@@ -383,10 +493,12 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
                 Pays d&apos;implantation {isMandatory ? '*' : '(Facultatif)'}
               </label>
               <select
+                required={isMandatory}
                 value={countryCode}
                 onChange={(e) => setCountryCode(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 text-slate-900 dark:text-white font-medium"
               >
+                <option value="">-- Sélectionnez un pays d&apos;implantation --</option>
                 {WORLD_COUNTRIES.map((c) => (
                   <option key={c.code} value={c.code}>
                     {c.name} ({c.dialCode} · Devise officielle : {c.currency} — {CURRENCY_CONFIG[c.currency]?.name || c.currency})
@@ -397,14 +509,15 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
 
             <div>
               <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Téléphone ({selectedCountry.dialCode}) {isMandatory ? '*' : '(Facultatif)'}
+                Téléphone {selectedCountry ? `(${selectedCountry.dialCode})` : ''} {isMandatory ? '*' : '(Facultatif)'}
               </label>
               <div className="flex items-center rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 overflow-hidden">
                 <span className="px-3.5 py-2.5 bg-slate-200/70 dark:bg-slate-800 font-mono italic font-bold text-slate-900 dark:text-white">
-                  {selectedCountry.dialCode}
+                  {selectedCountry ? selectedCountry.dialCode : '---'}
                 </span>
                 <input
                   type="tel"
+                  autoComplete="off"
                   required={isMandatory}
                   value={phoneLocal}
                   onChange={(e) => setPhoneLocal(e.target.value)}
@@ -424,6 +537,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
               </label>
               <input
                 type="text"
+                autoComplete="off"
                 required={isMandatory}
                 value={postalBox}
                 onChange={(e) => setPostalBox(e.target.value)}
@@ -438,10 +552,11 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
               </label>
               <input
                 type="email"
+                autoComplete="off"
                 required={isMandatory}
                 value={emailBox}
                 onChange={(e) => setEmailBox(e.target.value)}
-                placeholder={superAdmin.email || 'contact@prestataire.com'}
+                placeholder="contact@entreprise.com"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
               />
             </div>
@@ -451,10 +566,12 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
                 Secteur de Prestation de Services {isMandatory ? '*' : '(Facultatif)'}
               </label>
               <select
+                required={isMandatory}
                 value={sector}
                 onChange={(e) => setSector(e.target.value)}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-slate-900 dark:text-white"
               >
+                <option value="">-- Sélectionnez un secteur --</option>
                 {BUSINESS_SECTORS.map((s) => (
                   <option key={s} value={s}>
                     {s}
@@ -473,6 +590,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
               </label>
               <input
                 type="text"
+                autoComplete="off"
                 required={isMandatory}
                 value={registrationNumber}
                 onChange={(e) => setRegistrationNumber(e.target.value)}
@@ -491,6 +609,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
               </label>
               <input
                 type="text"
+                autoComplete="off"
                 required={isMandatory}
                 value={taxId}
                 onChange={(e) => setTaxId(e.target.value)}
@@ -502,10 +621,13 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
             {providerEntityType === 'personne_morale' ? (
               <div>
                 <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Capital Social ({selectedCountry.currency} — {CURRENCY_CONFIG[selectedCountry.currency]?.name || selectedCountry.currency})
+                  {selectedCountry
+                    ? `Capital Social (${selectedCountry.currency} — ${CURRENCY_CONFIG[selectedCountry.currency]?.name || selectedCountry.currency})`
+                    : 'Capital Social (Facultatif)'}
                 </label>
                 <input
                   type="text"
+                  autoComplete="off"
                   value={shareCapital}
                   onChange={(e) => setShareCapital(e.target.value)}
                   placeholder="Montant du capital social"
@@ -519,6 +641,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
                 </label>
                 <input
                   type="text"
+                  autoComplete="off"
                   value={website}
                   onChange={(e) => setWebsite(e.target.value)}
                   placeholder="https://..."
@@ -535,6 +658,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
               </label>
               <input
                 type="text"
+                autoComplete="off"
                 required={isMandatory}
                 value={headquartersAddress}
                 onChange={(e) => setHeadquartersAddress(e.target.value)}
@@ -549,6 +673,7 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
                 </label>
                 <input
                   type="text"
+                  autoComplete="off"
                   value={website}
                   onChange={(e) => setWebsite(e.target.value)}
                   placeholder="https://..."
@@ -558,16 +683,103 @@ export const CompanyOnboardingWizard: React.FC<CompanyOnboardingWizardProps> = (
             )}
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
-            <p className="text-[11px] text-slate-500">
-              Vous pourrez ensuite embaucher vos employés dans le <strong>Module Employés</strong> puis attribuer des comptes collaborateurs aux employés embauchés.
-            </p>
+          {/* ===================================================================
+              CODE OPÉRATION UNIQUE (COPUN) — CONSULTANT OPÉRATION
+          =================================================================== */}
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Code Opération Unique (COPUN) — Consultant Opération{' '}
+                  <span className="font-normal text-slate-500 dark:text-slate-400">(Facultatif)</span>
+                </h3>
+                <p className="text-slate-600 dark:text-slate-400 mt-0.5">
+                  Renseignez le COPUN valide remis par votre Consultant Opération afin qu&apos;il bénéficie des commissions générées par les souscriptions d&apos;abonnements de cette entreprise (ainsi que de vos entreprises suivantes). Ce champ est entièrement facultatif.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <input
+                type="text"
+                autoComplete="off"
+                data-testid="onboarding-copun-input"
+                value={copunInput}
+                onChange={(e) => {
+                  const val = e.target.value.toUpperCase();
+                  setCopunInput(val);
+                  if (verifiedConsultant && normalizeCopunCode(val) !== verifiedConsultant.copunCode) {
+                    setVerifiedConsultant(null);
+                    setCopunCheckStatus('idle');
+                  }
+                  setCopunErrorMsg('');
+                }}
+                onBlur={() => {
+                  if (copunInput.trim()) {
+                    void handleVerifyCopunCode(copunInput);
+                  }
+                }}
+                placeholder="EX: COPUN-AB12-CD34 (Facultatif)"
+                className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 font-mono text-sm font-bold uppercase tracking-wider text-slate-900 dark:text-white"
+              />
+              <button
+                type="button"
+                data-testid="onboarding-verify-copun-btn"
+                onClick={() => void handleVerifyCopunCode(copunInput)}
+                disabled={!copunInput.trim() || copunCheckStatus === 'checking'}
+                className="px-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 font-semibold whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                {copunCheckStatus === 'checking' ? 'Vérification...' : 'Vérifier le COPUN'}
+              </button>
+            </div>
+
+            {!copunInput.trim() && copunCheckStatus !== 'valid' && (
+              <div
+                data-testid="onboarding-no-copun-notice"
+                className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400 flex items-start gap-2.5"
+              >
+                <Info className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
+                <span>
+                  Champ facultatif — Aucun COPUN renseigné : l&apos;entreprise créée ne sera attribuée à aucun Consultant Opération ni Super Consultant Opération, et personne ne pourra bénéficier de commissions sur ses différentes souscriptions d&apos;abonnements.
+                </span>
+              </div>
+            )}
+
+            {copunCheckStatus === 'valid' && verifiedConsultant && (
+              <div
+                data-testid="onboarding-copun-verified"
+                className="p-3 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200 flex items-center gap-2.5"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <div>
+                  <span className="font-semibold">COPUN vérifié ({verifiedConsultant.copunCode})</span>
+                  <span className="mx-1.5 text-emerald-600 dark:text-emerald-400">·</span>
+                  <span>
+                    Titulaire du COPUN : <strong className="uppercase">{verifiedConsultant.consultantName}</strong>
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {copunCheckStatus === 'invalid' && copunErrorMsg && (
+              <div
+                data-testid="onboarding-copun-error"
+                className="p-3 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200 flex items-center gap-2.5"
+              >
+                <Info className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                <span>{copunErrorMsg}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="flex justify-end pt-4 border-t border-slate-100 dark:border-slate-800">
             <button
               type="submit"
+              data-testid="onboarding-submit-btn"
               className="px-6 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold flex items-center justify-center gap-2 cursor-pointer shrink-0"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>Ouvrir l&apos;Espace Privé du Prestataire</span>
+              <span>Valider et accéder à l&apos;application</span>
             </button>
           </div>
         </form>

@@ -466,6 +466,7 @@ export type SystemAndEnterpriseRoleId =
   | 'moas'
   | 'teleconseiller'
   | 'consultant_operation'
+  | 'super_consultant_operation'
   | 'super_admin'
   | 'manager'
   | 'accountant'
@@ -624,10 +625,22 @@ export const ENTERPRISE_ROLES: RolePermission[] = [
   },
   {
     id: 'consultant_operation',
-    label: 'Consultant Opération Serveur SaaS',
-    functionTitle: 'Ingénierie des Opérations & Monitoring Serveur SaaS',
+    label: 'Consultant Opération (Portail COPUN)',
+    functionTitle: 'Consultant Opération · Réseau COPUN',
     rightsDescription:
-      'Créé et géré exclusivement par le MOAS selon les droits d’accès attribués sur le Serveur SaaS. Aucun droit d’accès à l’application ERP.',
+      'Dispose d’un Code Opération Unique (COPUN) généré automatiquement. Accès strictement limité à son Portail COPUN (entreprises créées avec son COPUN, abonnements, commissions et historique de connexion). Peut évoluer vers Super Consultant Opération lorsque les conditions préétablies sont remplies. Aucun droit d’accès aux serveurs ni à l’application ERP.',
+    canManageTeam: false,
+    canValidateInvoices: false,
+    canRecordPayments: false,
+    canManageProjects: false,
+    isSystemRole: true,
+  },
+  {
+    id: 'super_consultant_operation',
+    label: 'Super Consultant Opération (Chef d’Équipe COPUN)',
+    functionTitle: 'Super Consultant Opération · Supervision Équipe COPUN',
+    rightsDescription:
+      'Grade atteint par un Consultant Opération remplissant les conditions préétablies. Supervise les actions et activités des Consultants Opérations affectés à son équipe par le MOAS, perçoit sa commission propre (taux AdGenSys) ainsi qu’une micro-commission (taux AdGenSys) sur les abonnements des entreprises de son équipe. Aucun droit d’accès aux serveurs ni à l’application ERP.',
     canManageTeam: false,
     canValidateInvoices: false,
     canRecordPayments: false,
@@ -1816,5 +1829,163 @@ export function getCountryFiscalAndAccountingFramework(countryCode?: string): Co
   };
 }
 
+// ============================================================================
+// INITIALES DE LA RAISON SOCIALE & MATRICULE DU PERSONNEL
+// ============================================================================
 
+const MATRICULE_CONNECTOR_WORDS = new Set([
+  'and',
+  'or',
+  'of',
+  'the',
+  'for',
+  'in',
+  'on',
+  'at',
+  'by',
+  'to',
+  'with',
+  'et',
+  'ou',
+  'de',
+  'du',
+  'des',
+  'la',
+  'le',
+  'les',
+  'l',
+  'd',
+  'en',
+  'au',
+  'aux',
+  'a',
+  'par',
+  'pour',
+  'sur',
+  'avec',
+  'sans',
+  'chez',
+]);
 
+/**
+ * Calcule automatiquement les initiales de la raison sociale de l'entreprise prestataire.
+ * Exemple : "Industrial Business and engineering system" -> "IBES"
+ */
+export function extractCompanyInitials(companyName?: string): string {
+  const cleaned = (companyName || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[&/\\.,'"’()\-_]+/g, ' ')
+    .trim();
+
+  if (!cleaned) return 'ENT';
+
+  const allWords = cleaned.split(/\s+/).filter((w) => /[A-Za-z0-9]/.test(w));
+  if (allWords.length === 0) return 'ENT';
+
+  const significantWords = allWords.filter(
+    (w) => !MATRICULE_CONNECTOR_WORDS.has(w.toLowerCase())
+  );
+  const targetWords = significantWords.length >= 2 ? significantWords : allWords;
+
+  if (targetWords.length === 1) {
+    return targetWords[0].replace(/[^A-Za-z0-9]/g, '').slice(0, 4).toUpperCase() || 'ENT';
+  }
+
+  const initials = targetWords
+    .map((w) => w.replace(/[^A-Za-z0-9]/g, '').charAt(0).toUpperCase())
+    .filter(Boolean)
+    .join('')
+    .slice(0, 8);
+
+  return initials || 'ENT';
+}
+
+export function generateUniqueEmployeeMatricule(
+  existingCount: number,
+  companyName?: string
+): string {
+  const prefix = extractCompanyInitials(companyName);
+  const year = new Date().getFullYear();
+  const seq = String(existingCount + 1).padStart(4, '0');
+  const rand = Math.floor(10 + Math.random() * 89);
+  return `${prefix}-${year}-${seq}-${rand}`;
+}
+
+export function normalizeEmployeeMatriculePrefix(
+  matricule: string,
+  companyName?: string
+): string {
+  const cleanMat = (matricule || '').trim().toUpperCase();
+  const prefix = extractCompanyInitials(companyName);
+  if (!cleanMat) return generateUniqueEmployeeMatricule(0, companyName);
+  if (/^(MEP|EMP)-/i.test(cleanMat) && prefix && prefix !== 'MEP') {
+    return cleanMat.replace(/^(MEP|EMP)-/i, `${prefix}-`);
+  }
+  return cleanMat;
+}
+
+export const SHARED_PROJECT_EXPLOITATION_TYPES: {
+  id: 'construction_btp' | 'it_cloud' | 'energie_solaire' | 'logistique_supply' | 'conseil_services' | 'tous';
+  label: string;
+  shortLabel: string;
+  description: string;
+}[] = [
+  {
+    id: 'construction_btp',
+    label: 'Génie Civil, BTP & Aménagement',
+    shortLabel: 'BTP & Génie Civil',
+    description: 'Chantiers de construction, matériaux d’œuvre, outillage et équipements de terrain.',
+  },
+  {
+    id: 'it_cloud',
+    label: 'Ingénierie IT, Réseaux & Cloud',
+    shortLabel: 'IT & Cloud',
+    description: 'Serveurs, licences logicielles, câblage structuré, cybersécurité et intégration.',
+  },
+  {
+    id: 'energie_solaire',
+    label: 'Énergie, Électricité & Solaire',
+    shortLabel: 'Énergie & Élec',
+    description: 'Panneaux photovoltaïques, transformateurs, TGBT, groupes électrogènes et câblage HT/BT.',
+  },
+  {
+    id: 'logistique_supply',
+    label: 'Logistique, Transport & Supply Chain',
+    shortLabel: 'Logistique',
+    description: 'Flotte, manutention, emballage, transit et équipements d’entreposage.',
+  },
+  {
+    id: 'conseil_services',
+    label: 'Ingénierie Conseil & Services Généraux',
+    shortLabel: 'Conseil & Services',
+    description: 'Prestations intellectuelles, audits techniques, formations et maintenance.',
+  },
+  {
+    id: 'tous',
+    label: 'Transversal / Multi-Projets',
+    shortLabel: 'Multi-Projets',
+    description: 'Articles et ressources transversales utilisables sur tout type de projet.',
+  },
+];
+
+export function checkAccountAuthorizedForWebServer(
+  account: { role?: string; createdByRole?: string } | null
+): boolean {
+  if (!account) return false;
+  const role = String(account.role || '').toLowerCase();
+  const createdBy = String(account.createdByRole || '').toLowerCase();
+  if (
+    role === 'super_admin' ||
+    role === 'manager' ||
+    role === 'accountant' ||
+    role === 'collaborator' ||
+    role === 'viewer' ||
+    role === 'consultant_operation' ||
+    role === 'super_consultant_operation' ||
+    createdBy === 'super_admin'
+  ) {
+    return false;
+  }
+  return role === 'adgensys' || role === 'moas' || role === 'teleconseiller';
+}

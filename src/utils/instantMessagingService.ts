@@ -6,6 +6,8 @@ export type InstantMessageCategory =
   | 'auth_otp'
   | 'invoice_validated'
   | 'project_milestone'
+  | 'budget_threshold_85'
+  | 'stock_rupture_under_7d'
   | 'deadline_j7'
   | 'payment_reminder'
   | 'document_share'
@@ -24,6 +26,10 @@ export interface InstantMessageRecord {
   subject?: string;
   body: string;
   status: 'queued' | 'dispatched' | 'delivered' | 'read';
+  providerLiveDispatched?: boolean;
+  deliveryChannelMode?: string;
+  directHandoffUrl?: string;
+  providerError?: string;
   providerReceiptId: string;
   gatewayNode: string;
   latencyMs: number;
@@ -316,6 +322,28 @@ export async function dispatchInstantMessage(params: {
   }
 
   const nowIso = new Date().toISOString();
+  const buildFallbackHandoffUrl = (ch: InstantMessageChannel): string | undefined => {
+    const safeBody = params.body.slice(0, 1800);
+    if (ch === 'whatsapp') {
+      const digits = (params.recipientPhone || '').replace(/[^\d]/g, '');
+      return digits.length >= 8
+        ? `https://wa.me/${digits}?text=${encodeURIComponent(safeBody)}`
+        : undefined;
+    }
+    if (ch === 'sms') {
+      const cleanPhone = (params.recipientPhone || '').replace(/[^\d+]/g, '');
+      return cleanPhone.replace(/[^\d]/g, '').length >= 8
+        ? `sms:${cleanPhone}?body=${encodeURIComponent(safeBody)}`
+        : undefined;
+    }
+    const mail = (params.recipientEmail || '').trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)
+      ? `mailto:${encodeURIComponent(mail)}?subject=${encodeURIComponent(
+          params.subject || 'Notification Officielle'
+        )}&body=${encodeURIComponent(safeBody)}`
+      : undefined;
+  };
+
   const fallbackRecords: InstantMessageRecord[] = channelsToUse.map((ch) => {
     const hash = computeClientReceiptHash(`${ch}:${params.recipientName}:${nowIso}`);
     const rec: InstantMessageRecord = {
@@ -329,7 +357,11 @@ export async function dispatchInstantMessage(params: {
       recipientEmail: params.recipientEmail || '',
       subject: params.subject || 'Notification Instantanée My Easy Project',
       body: params.body,
-      status: 'delivered',
+      status: 'queued',
+      providerLiveDispatched: false,
+      deliveryChannelMode: 'cloud_queue_direct_handoff',
+      directHandoffUrl: buildFallbackHandoffUrl(ch),
+      providerError: 'Serveur de messagerie inaccessible — relais direct terminal prêt.',
       providerReceiptId:
         ch === 'whatsapp'
           ? `wamid.HBgM${hash}`
@@ -546,6 +578,12 @@ export function subscribeToRealtimeMessagingStream(callbacks: {
   onRemoteDisconnectOtpAlert?: (alert: RealtimeRemoteDisconnectOtpAlert) => void;
   onSessionRevoked?: (revocation: RealtimeSessionRevokedEvent) => void;
   onIntrusionBlocked?: (data: { accountId: string; blockedAt: string }) => void;
+  onSessionPresenceUpdated?: (data: {
+    action?: string;
+    accountId?: string;
+    tenantId?: string;
+    terminalId?: string;
+  }) => void;
 }): () => void {
   let eventSource: EventSource | null = null;
   let broadcastChannel: BroadcastChannel | null = null;
@@ -609,6 +647,18 @@ export function subscribeToRealtimeMessagingStream(callbacks: {
           const data = JSON.parse(ev.data);
           if (data && data.accountId) {
             callbacks.onIntrusionBlocked?.(data);
+          }
+        } catch {
+          // ignore
+        }
+      });
+      eventSource.addEventListener('session_presence_updated', (ev: MessageEvent) => {
+        try {
+          const data = JSON.parse(ev.data);
+          callbacks.onSessionPresenceUpdated?.(data);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('mep-session-presence-updated', { detail: data }));
+            window.dispatchEvent(new CustomEvent('mep-subscription-updated'));
           }
         } catch {
           // ignore

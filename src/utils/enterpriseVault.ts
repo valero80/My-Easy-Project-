@@ -594,7 +594,7 @@ export function collectLocalBrowserSnapshot(): ImmutableVaultSnapshot {
     // Ignore parse errors
   }
 
-  // Merge accounts from all known keys (including v3 and permanent backup)
+  // Merge accounts from all known keys (including v3, permanent backup, staff and client portals)
   const accountKeys = [
     'mep_enterprise_accounts_v3',
     'mep_enterprise_accounts_permanent_backup',
@@ -602,6 +602,10 @@ export function collectLocalBrowserSnapshot(): ImmutableVaultSnapshot {
     'mep_backup_local_accounts_permanent',
     'mep_local_accounts_v1',
     'mep_local_accounts',
+    'mep_accounts',
+    'mep_accounts_backup_v1',
+    'mep_personal_employee_accounts_v1',
+    'mep_client_portal_accounts_v1',
   ];
   for (const key of accountKeys) {
     try {
@@ -803,6 +807,24 @@ export async function persistMergedSnapshotLocally(
         localStorage.setItem('mep_enterprise_accounts_permanent_backup', serializedAccounts);
         localStorage.setItem('mep_local_accounts_v2', serializedAccounts);
         localStorage.setItem('mep_backup_local_accounts_permanent', serializedAccounts);
+        localStorage.setItem('mep_accounts', serializedAccounts);
+        localStorage.setItem('mep_accounts_backup_v1', serializedAccounts);
+        const personnelAccs = finalSnapshot.accounts.filter(
+          (a: any) =>
+            a &&
+            (a.accountPortalType === 'personnel_24_7' || String(a.id || '').startsWith('pers_acc_'))
+        );
+        if (personnelAccs.length > 0) {
+          localStorage.setItem('mep_personal_employee_accounts_v1', JSON.stringify(personnelAccs));
+        }
+        const clientAccs = finalSnapshot.accounts.filter(
+          (a: any) =>
+            a &&
+            (a.accountPortalType === 'client_24_7' || String(a.id || '').startsWith('cli_acc_'))
+        );
+        if (clientAccs.length > 0) {
+          localStorage.setItem('mep_client_portal_accounts_v1', JSON.stringify(clientAccs));
+        }
       }
       if (Object.keys(finalSnapshot.enterpriseRegistry).length > 0) {
         const serializedRegistry = JSON.stringify(finalSnapshot.enterpriseRegistry);

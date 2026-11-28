@@ -3,7 +3,9 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
-  :root {
+  :root,
+  html[data-theme="light"],
+  html.theme-light {
     --font-display: 'Outfit', sans-serif;
     --font-sans: 'Plus Jakarta Sans', sans-serif;
     --font-mono: 'JetBrains Mono', monospace;
@@ -15,10 +17,60 @@
     --mep-sky: #0284c7;
     --mep-orange: #f97316;
     --mep-orange-deep: #ea580c;
+
+    /* Tokens de surface — Thème Light (Clarté Diurne) */
+    --mep-theme-name: 'Light';
+    --mep-bg-canvas: #f8fafc;
+    --mep-bg-surface: #ffffff;
+    --mep-bg-elevated: #f1f5f9;
+    --mep-text-primary: #0f172a;
+    --mep-text-muted: #475569;
+    --mep-border-color: rgba(15, 23, 42, 0.1);
+    --mep-ring-glow: rgba(29, 78, 216, 0.22);
+    color-scheme: light;
+  }
+
+  html.dark[data-theme="dark"],
+  html.theme-dark {
+    /* Tokens de surface — Thème Dark (Ardoise Carbone) */
+    --mep-theme-name: 'Dark';
+    --mep-bg-canvas: #090d16;
+    --mep-bg-surface: #0f172a;
+    --mep-bg-elevated: #1e293b;
+    --mep-text-primary: #f8fafc;
+    --mep-text-muted: #94a3b8;
+    --mep-border-color: rgba(148, 163, 184, 0.16);
+    --mep-ring-glow: rgba(56, 189, 248, 0.28);
+    color-scheme: dark;
+  }
+
+  html.dark.midnight,
+  html[data-theme="midnight"],
+  html.theme-midnight {
+    /* Tokens de surface — Thème Midnight (Bleu Abyssal OLED) */
+    --mep-theme-name: 'Midnight';
+    --mep-bg-canvas: #030712;
+    --mep-bg-surface: #060b16;
+    --mep-bg-elevated: #0b1326;
+    --mep-text-primary: #eef2ff;
+    --mep-text-muted: #a5b4fc;
+    --mep-border-color: rgba(99, 102, 241, 0.28);
+    --mep-ring-glow: rgba(99, 102, 241, 0.42);
+    color-scheme: dark;
+  }
+
+  html[data-contrast="high"] {
+    --mep-border-color: rgba(59, 130, 246, 0.48);
   }
 
   body {
     font-family: var(--font-sans);
+    background-color: var(--mep-bg-canvas);
+    color: var(--mep-text-primary);
+    transition:
+      background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   h1, h2, h3, h4, .font-display {
@@ -30,6 +82,188 @@
     font-variant-numeric: tabular-nums;
   }
 }
+
+/* Retour visuel immédiat lors du basculement de thème (Light / Dark / Midnight) */
+@keyframes mepThemeFlashPulse {
+  0% {
+    box-shadow: inset 0 0 0 3px var(--mep-ring-glow);
+  }
+  100% {
+    box-shadow: inset 0 0 0 0 transparent;
+  }
+}
+
+html.mep-theme-switching body {
+  animation: mepThemeFlashPulse 420ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Styles distinctifs du mode Midnight dans index.css */
+html.midnight body,
+html[data-theme="midnight"] body {
+  background-color: #030712;
+  background-image:
+    radial-gradient(at 12% 8%, rgba(29, 78, 216, 0.14) 0px, transparent 48%),
+    radial-gradient(at 88% 12%, rgba(99, 102, 241, 0.12) 0px, transparent 45%);
+  color: #eef2ff;
+  letter-spacing: 0.004em;
+}
+
+html.midnight .surface-card-fluid,
+html[data-theme="midnight"] .surface-card-fluid {
+  background-color: #060b16 !important;
+  border-color: rgba(99, 102, 241, 0.26) !important;
+  box-shadow: 0 10px 28px -10px rgba(2, 6, 23, 0.85);
+}
+
+html.midnight .mep-brand-surface-header,
+html[data-theme="midnight"] .mep-brand-surface-header {
+  background: linear-gradient(
+    180deg,
+    rgba(3, 7, 18, 0.98) 0%,
+    rgba(6, 11, 22, 0.97) 100%
+  );
+  border-bottom: 1px solid rgba(99, 102, 241, 0.38);
+}
+
+html.midnight .mep-brand-subnav,
+html[data-theme="midnight"] .mep-brand-subnav {
+  background: linear-gradient(
+    90deg,
+    rgba(6, 11, 22, 0.92) 0%,
+    rgba(15, 23, 42, 0.9) 60%,
+    rgba(79, 70, 229, 0.18) 100%
+  );
+  border-bottom: 1px solid rgba(99, 102, 241, 0.35);
+}
+
+/* ============================================================================
+   OPTIMISATION DES CONTRASTES RECHARTS POUR LE THÈME MIDNIGHT (SESSIONS NOCTURNES)
+   Améliore la lisibilité des axes, grilles, infobulles, légendes et séries
+   sur fond bleu abyssal OLED (#030712 / #060b16) sans éblouissement.
+============================================================================ */
+html.midnight .recharts-wrapper,
+html.dark.midnight .recharts-wrapper,
+html[data-theme="midnight"] .recharts-wrapper,
+html.theme-midnight .recharts-wrapper {
+  color: #e2e8f0;
+}
+
+/* Étiquettes d'axes cartésiens & polaires (BarChart, LineChart, AreaChart, ScatterChart, RadarChart) */
+html.midnight .recharts-cartesian-axis-tick-value,
+html.dark.midnight .recharts-cartesian-axis-tick-value,
+html[data-theme="midnight"] .recharts-cartesian-axis-tick-value,
+html.theme-midnight .recharts-cartesian-axis-tick-value,
+html.midnight .recharts-polar-angle-axis-tick-value,
+html.dark.midnight .recharts-polar-angle-axis-tick-value,
+html[data-theme="midnight"] .recharts-polar-angle-axis-tick-value,
+html.theme-midnight .recharts-polar-angle-axis-tick-value,
+html.midnight .recharts-polar-radius-axis-tick-value,
+html.dark.midnight .recharts-polar-radius-axis-tick-value,
+html[data-theme="midnight"] .recharts-polar-radius-axis-tick-value,
+html.theme-midnight .recharts-polar-radius-axis-tick-value {
+  fill: #e2e8f0 !important;
+  font-weight: 500;
+}
+
+html.midnight .recharts-cartesian-axis-tick-value tspan,
+html[data-theme="midnight"] .recharts-cartesian-axis-tick-value tspan,
+html.midnight .recharts-polar-angle-axis-tick-value tspan,
+html[data-theme="midnight"] .recharts-polar-angle-axis-tick-value tspan,
+html.midnight .recharts-polar-radius-axis-tick-value tspan,
+html[data-theme="midnight"] .recharts-polar-radius-axis-tick-value tspan {
+  fill: #e2e8f0 !important;
+}
+
+/* Lignes d'axes et graduations */
+html.midnight .recharts-cartesian-axis-line,
+html[data-theme="midnight"] .recharts-cartesian-axis-line,
+html.midnight .recharts-cartesian-axis-tick-line,
+html[data-theme="midnight"] .recharts-cartesian-axis-tick-line {
+  stroke: rgba(148, 163, 184, 0.5) !important;
+}
+
+/* Grilles cartésiennes et polaires à contraste calibré (visibles mais reposantes la nuit) */
+html.midnight .recharts-cartesian-grid line,
+html[data-theme="midnight"] .recharts-cartesian-grid line,
+html.midnight .recharts-cartesian-grid-horizontal line,
+html[data-theme="midnight"] .recharts-cartesian-grid-horizontal line,
+html.midnight .recharts-cartesian-grid-vertical line,
+html[data-theme="midnight"] .recharts-cartesian-grid-vertical line {
+  stroke: rgba(129, 140, 248, 0.24) !important;
+  stroke-opacity: 1 !important;
+}
+
+html.midnight .recharts-polar-grid-concentric-polygon,
+html[data-theme="midnight"] .recharts-polar-grid-concentric-polygon,
+html.midnight .recharts-polar-grid-concentric-circle,
+html[data-theme="midnight"] .recharts-polar-grid-concentric-circle,
+html.midnight .recharts-polar-grid-angle line,
+html[data-theme="midnight"] .recharts-polar-grid-angle line {
+  stroke: rgba(129, 140, 248, 0.34) !important;
+}
+
+/* Légendes et étiquettes de données / lignes de référence */
+html.midnight .recharts-legend-item-text,
+html[data-theme="midnight"] .recharts-legend-item-text {
+  color: #f1f5f9 !important;
+  font-weight: 600;
+}
+
+html.midnight .recharts-label,
+html[data-theme="midnight"] .recharts-label,
+html.midnight .recharts-reference-line-label,
+html[data-theme="midnight"] .recharts-reference-line-label {
+  fill: #f8fafc !important;
+  font-weight: 600;
+}
+
+/* Infobulles Recharts (Tooltips) haute lisibilité nocturne */
+html.midnight .recharts-default-tooltip,
+html[data-theme="midnight"] .recharts-default-tooltip {
+  background-color: #0b1326 !important;
+  border: 1px solid rgba(129, 140, 248, 0.58) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 14px 34px -8px rgba(2, 6, 23, 0.92) !important;
+  color: #f8fafc !important;
+}
+
+html.midnight .recharts-tooltip-label,
+html[data-theme="midnight"] .recharts-tooltip-label {
+  color: #f8fafc !important;
+  font-weight: 700 !important;
+}
+
+html.midnight .recharts-tooltip-item-name,
+html[data-theme="midnight"] .recharts-tooltip-item-name,
+html.midnight .recharts-tooltip-item-value,
+html[data-theme="midnight"] .recharts-tooltip-item-value,
+html.midnight .recharts-tooltip-item-separator,
+html[data-theme="midnight"] .recharts-tooltip-item-separator {
+  color: #e2e8f0 !important;
+  font-weight: 600 !important;
+}
+
+/* Curseur de survol sur barres et lignes */
+html.midnight .recharts-tooltip-cursor,
+html[data-theme="midnight"] .recharts-tooltip-cursor {
+  fill: rgba(99, 102, 241, 0.14) !important;
+  stroke: rgba(129, 140, 248, 0.55) !important;
+}
+
+/* Renforcement subtil de luminosité & saturation des séries graphiques sur fond OLED */
+html.midnight .recharts-surface .recharts-bar-rectangle path,
+html[data-theme="midnight"] .recharts-surface .recharts-bar-rectangle path,
+html.midnight .recharts-surface .recharts-line-curve,
+html[data-theme="midnight"] .recharts-surface .recharts-line-curve,
+html.midnight .recharts-surface .recharts-area-curve,
+html[data-theme="midnight"] .recharts-surface .recharts-area-curve,
+html.midnight .recharts-surface .recharts-radar-polygon,
+html[data-theme="midnight"] .recharts-surface .recharts-radar-polygon,
+html.midnight .recharts-surface .recharts-scatter-symbol,
+html[data-theme="midnight"] .recharts-surface .recharts-scatter-symbol {
+  filter: brightness(1.16) saturate(1.18);
+}
+
 
 /* Ruban supérieur aux couleurs officielles du logo (Bleu Marine #0A2558 -> Bleu Roi #1D4ED8 -> Orange Vif #F97316) */
 .mep-brand-header-ribbon {
@@ -169,13 +403,25 @@
 }
 
 .surface-card-fluid {
-  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
-    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    translate 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.surface-card-fluid:hover {
+.surface-card-fluid:not(.dashboard-widget-card):not([class*="hover:translate-y-"]):hover {
   transform: translateY(-1px);
+  border-color: rgba(29, 78, 216, 0.35);
+}
+
+.dashboard-widget-card {
+  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    translate 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.dashboard-widget-card:hover {
   border-color: rgba(29, 78, 216, 0.35);
 }
 
@@ -442,3 +688,195 @@
     transform: none !important;
   }
 }
+
+/* ============================================================================
+   FEUILLE DE STYLE D'IMPRESSION (@media print — A4 PORTRAIT)
+   Optimise l'impression des factures, devis, proformas et rapports de projet :
+   - Formatage strict en orientation A4 Portrait (@page { size: A4 portrait; })
+   - Masque les éléments de navigation, barres d'actions, filtres et boutons
+   - Préserve la visibilité de l'identité visuelle et de l'en-tête de l'entreprise
+   - Formate les tableaux pour tenir en largeur A4 portrait sans débordement
+   ============================================================================ */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm 10mm;
+  }
+
+  *,
+  *::before,
+  *::after {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    font-size: 10pt !important;
+    line-height: 1.38 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 210mm !important;
+    max-width: 100% !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* Masquer tous les éléments de navigation, barres d'actions, filtres et boutons interactifs */
+  header:not(.mep-print-company-branding),
+  nav,
+  aside,
+  footer:not(.mep-print-company-branding),
+  [role="navigation"],
+  .mep-brand-header-ribbon,
+  .mep-brand-surface-header,
+  .mep-brand-subnav,
+  .mep-no-print,
+  .no-print,
+  .print\:hidden,
+  button:not(.mep-print-keep),
+  input[type="file"],
+  select:not(.mep-print-keep) {
+    display: none !important;
+  }
+
+  /* Garantir la visibilité permanente du branding de l'entreprise (logo, raison sociale, en-tête officiel) */
+  .mep-print-company-branding,
+  .mep-company-letterhead,
+  [data-print-branding="true"] {
+    display: flex !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  .mep-print-company-branding img,
+  .mep-company-letterhead img,
+  [data-print-branding="true"] img {
+    display: inline-block !important;
+    visibility: visible !important;
+    max-height: 64px !important;
+  }
+
+  /* Lorsqu'une modale d'impression de facture / devis ou de rapport 360° (.mep-print-document-modal) est ouverte,
+     masquer l'arrière-plan de l'application pour n'imprimer que le document ou le rapport */
+  body:has(.mep-print-document-modal) main {
+    display: none !important;
+  }
+
+  .mep-print-document-modal {
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    max-width: 190mm !important;
+    max-height: none !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 auto !important;
+    border: none !important;
+    display: block !important;
+  }
+
+  .mep-print-document-modal > div,
+  .mep-print-sheet {
+    width: 100% !important;
+    max-width: 190mm !important;
+    max-height: none !important;
+    min-height: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 auto !important;
+    border: none !important;
+    border-radius: 0 !important;
+  }
+
+  /* Déplier toutes les zones scrollables pour que les rapports de projet et factures s'impriment en intégralité */
+  main,
+  .overflow-x-auto,
+  .overflow-y-auto,
+  .overflow-hidden,
+  .max-h-64,
+  .max-h-72,
+  .max-h-80,
+  .max-h-96,
+  .max-h-\[360px\],
+  .max-h-\[380px\],
+  .max-h-\[90vh\],
+  .max-h-\[92vh\],
+  .max-h-\[94vh\] {
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  /* Formatage rigoureux des tableaux pour l'orientation A4 Portrait (factures, devis, liasse fiscale, rapports de projet) */
+  table {
+    width: 100% !important;
+    max-width: 190mm !important;
+    table-layout: auto !important;
+    border-collapse: collapse !important;
+    border-spacing: 0 !important;
+    page-break-inside: auto;
+    font-size: 9pt !important;
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+    margin-bottom: 10pt !important;
+  }
+
+  thead {
+    display: table-header-group !important;
+  }
+
+  tfoot {
+    display: table-footer-group !important;
+  }
+
+  tr {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+  }
+
+  th,
+  td {
+    border: 1px solid #cbd5e1 !important;
+    padding: 5px 7px !important;
+    vertical-align: top !important;
+    color: #0f172a !important;
+    word-break: break-word !important;
+    overflow-wrap: break-word !important;
+  }
+
+  thead th {
+    background-color: #f1f5f9 !important;
+    color: #0f172a !important;
+    font-weight: 700 !important;
+    text-transform: uppercase !important;
+    font-size: 8pt !important;
+    letter-spacing: 0.03em !important;
+  }
+
+  tbody tr:nth-child(even) td {
+    background-color: #f8fafc !important;
+  }
+
+  /* Éviter les coupures de cartes KPI, résumés budgétaires et blocs de signatures entre deux pages */
+  .surface-card-fluid,
+  .project-card-transition,
+  .mep-print-avoid-break {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+  }
+}
+
+

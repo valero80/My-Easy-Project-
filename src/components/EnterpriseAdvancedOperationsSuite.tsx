@@ -45,6 +45,11 @@ import {
 } from '../utils/i18n';
 import { CatalogItem, EmployeeRecord, PayslipRecord, PurchaseOrderRecord } from './ErpModules';
 import { LocalAccountRecord } from './AuthPortal';
+import {
+  extractCompanyInitials,
+  normalizeEmployeeMatriculePrefix,
+} from '../utils/countries';
+import { exportEnterpriseConnectionAuditToCSV } from '../utils/exporters';
 
 // ============================================================================
 // 1. PAPIER ENTÊTE & LOGO D'ENTREPRISE (MODÈLE GÉNÉRÉ OU PAPIER ENTÊTE IMPORTÉ)
@@ -2324,12 +2329,47 @@ export const ProfessionalProjectEvaluationModule: React.FC<{
 // ============================================================================
 
 export const AutomaticHiringLetterGenerator: React.FC<{
+  tenantId?: string;
   companyName: string;
   currency: Currency;
   employees: EmployeeRecord[];
   letterhead: CompanyLetterheadConfig;
   onTriggerToast?: (msg: string) => void;
-}> = ({ companyName, currency, employees, letterhead, onTriggerToast }) => {
+  onProvisionEmployeePersonalAccount?: (acc: any) => void;
+}> = ({
+  tenantId: propTenantId,
+  companyName,
+  currency,
+  employees,
+  letterhead,
+  onTriggerToast,
+  onProvisionEmployeePersonalAccount,
+}) => {
+  const resolvedTenantId = useMemo(() => {
+    if (propTenantId && propTenantId !== 'default_tenant') return propTenantId;
+    try {
+      const actRaw = localStorage.getItem('mep_active_account_session_v1');
+      if (actRaw) {
+        const parsed = JSON.parse(actRaw);
+        if (parsed?.tenantId && parsed.tenantId !== 'default_tenant') return String(parsed.tenantId);
+      }
+      const regRaw = localStorage.getItem('mep_enterprise_registry_v3');
+      if (regRaw) {
+        const reg = JSON.parse(regRaw);
+        const match = Object.entries(reg || {}).find(
+          ([, v]: [string, any]) =>
+            v &&
+            String(v.companyName || '').trim().toLowerCase() ===
+              String(companyName || letterhead.companyName || '').trim().toLowerCase()
+        );
+        if (match?.[0]) return match[0];
+      }
+    } catch {
+      // ignore
+    }
+    return propTenantId || 'default_tenant';
+  }, [propTenantId, companyName, letterhead.companyName]);
+
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>(employees[0]?.id || 'custom');
   const [activeDocTab, setActiveDocTab] = useState<'employment_contract' | 'hiring_letter'>(
     'employment_contract'
@@ -2339,11 +2379,18 @@ export const AutomaticHiringLetterGenerator: React.FC<{
     [employees, selectedEmployeeId]
   );
 
+  const companyInitialsPrefix = useMemo(
+    () => extractCompanyInitials(companyName || letterhead.companyName),
+    [companyName, letterhead.companyName]
+  );
+
   const [candidateFullName, setCandidateFullName] = useState<string>(
     selectedEmp ? selectedEmp.fullName : 'KOUASSI Jean-Marc'
   );
   const [candidateMatricule, setCandidateMatricule] = useState<string>(
-    selectedEmp?.matricule || 'EMP-2026-009'
+    selectedEmp?.matricule
+      ? normalizeEmployeeMatriculePrefix(selectedEmp.matricule, companyName || letterhead.companyName)
+      : `${extractCompanyInitials(companyName || letterhead.companyName)}-2026-0009`
   );
   const [jobTitle, setJobTitle] = useState<string>(
     selectedEmp?.position || 'Ingénieur Travaux & Chef de Chantier'
@@ -2369,14 +2416,23 @@ export const AutomaticHiringLetterGenerator: React.FC<{
 
   // Mot de passe par défaut généré automatiquement pour le Compte Personnel (à changer à la 1re connexion)
   const generatedDefaultPassword = useMemo(() => {
-    const cleanMat = (candidateMatricule || 'EMP001').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-    return `MEP-PERS-${cleanMat.slice(-6)}-2026!`;
-  }, [candidateMatricule]);
+    const cleanMat = (candidateMatricule || `${companyInitialsPrefix}001`)
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase();
+    return `${companyInitialsPrefix}-PERS-${cleanMat.slice(-6)}-2026!`;
+  }, [candidateMatricule, companyInitialsPrefix]);
 
   useEffect(() => {
     if (selectedEmp) {
       setCandidateFullName(selectedEmp.fullName);
-      setCandidateMatricule(selectedEmp.matricule || 'EMP-2026-001');
+      setCandidateMatricule(
+        selectedEmp.matricule
+          ? normalizeEmployeeMatriculePrefix(
+              selectedEmp.matricule,
+              companyName || letterhead.companyName
+            )
+          : `${companyInitialsPrefix}-2026-0001`
+      );
       setJobTitle(selectedEmp.position || 'Cadre Technique');
       setDepartment(selectedEmp.department || 'Direction des Opérations');
       setContractType(selectedEmp.contractType || 'CDI');
@@ -2384,7 +2440,7 @@ export const AutomaticHiringLetterGenerator: React.FC<{
       setMonthlyGrossSalary(Number(selectedEmp.baseSalary || 450000));
       setCandidateAddress(`${selectedEmp.phone || ''} · ${selectedEmp.email || ''}`);
     }
-  }, [selectedEmp]);
+  }, [selectedEmp, companyName, letterhead.companyName, companyInitialsPrefix]);
 
   // Synchronisation automatique des Comptes Personnels 24h/7j (Matricule + Mot de passe) pour tous les salariés embauchés
   useEffect(() => {
@@ -2392,20 +2448,27 @@ export const AutomaticHiringLetterGenerator: React.FC<{
       const raw = localStorage.getItem('mep_personal_employee_accounts_v1');
       const existing: any[] = raw ? JSON.parse(raw) : [];
       let changed = false;
+      const newlySynced: any[] = [];
       employees.forEach((emp) => {
-        const mat = (emp.matricule || '').trim().toUpperCase();
+        const mat = normalizeEmployeeMatriculePrefix(
+          emp.matricule || '',
+          companyName || letterhead.companyName
+        );
         if (!mat) return;
         const already = existing.find(
-          (a) => (a.employeeMatricule || '').trim().toUpperCase() === mat
+          (a) =>
+            (a.employeeId && a.employeeId === emp.id) ||
+            (a.employeeMatricule || '').trim().toUpperCase() === mat
         );
         if (!already) {
           const cleanMat = mat.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-          const defPwd = `MEP-PERS-${cleanMat.slice(-6)}-2026!`;
-          existing.push({
+          const defPwd = `${companyInitialsPrefix}-PERS-${cleanMat.slice(-6)}-2026!`;
+          const rec = {
             id: `pers_acc_${emp.id}`,
-            tenantId: 'default_tenant',
+            employeeId: emp.id,
+            tenantId: resolvedTenantId,
             fullName: emp.fullName,
-            email: emp.email || `${cleanMat.toLowerCase()}@personnel-mep.local`,
+            email: emp.email || `${cleanMat.toLowerCase()}@personnel-entreprise.local`,
             phoneCountryIso: 'CI',
             phoneDialCode: '+225',
             phoneNumber: emp.phone || '0700000000',
@@ -2424,25 +2487,45 @@ export const AutomaticHiringLetterGenerator: React.FC<{
             companySetupCompleted: true,
             accountStatus: 'active',
             createdAt: emp.hireDate || new Date().toISOString(),
-          });
+          };
+          existing.push(rec);
+          newlySynced.push(rec);
           changed = true;
         }
       });
       if (changed) {
         localStorage.setItem('mep_personal_employee_accounts_v1', JSON.stringify(existing));
+        newlySynced.forEach((accRec) => {
+          onProvisionEmployeePersonalAccount?.(accRec);
+          fetch('/api/saas/auth/register', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ account: accRec }),
+          }).catch(() => {});
+        });
       }
     } catch {
       // ignore storage errors
     }
-  }, [employees, companyName, letterhead.companyName]);
+  }, [
+    employees,
+    companyName,
+    letterhead.companyName,
+    companyInitialsPrefix,
+    resolvedTenantId,
+    onProvisionEmployeePersonalAccount,
+  ]);
 
   const handleProvisionPersonalAccountAndContract = () => {
     try {
-      const mat = (candidateMatricule || 'EMP-2026-009').trim().toUpperCase();
+      const mat = normalizeEmployeeMatriculePrefix(
+        candidateMatricule || `${companyInitialsPrefix}-2026-0009`,
+        companyName || letterhead.companyName
+      );
       const raw = localStorage.getItem('mep_personal_employee_accounts_v1');
       const existing: any[] = raw ? JSON.parse(raw) : [];
       const cleanMat = mat.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-      const defPwd = `MEP-PERS-${cleanMat.slice(-6)}-2026!`;
+      const defPwd = `${companyInitialsPrefix}-PERS-${cleanMat.slice(-6)}-2026!`;
       const existingIdx = existing.findIndex(
         (a) => (a.employeeMatricule || '').trim().toUpperCase() === mat
       );
@@ -2452,7 +2535,10 @@ export const AutomaticHiringLetterGenerator: React.FC<{
           : defPwd;
       const record = {
         id: existingIdx >= 0 ? existing[existingIdx].id : `pers_acc_${Date.now()}`,
-        tenantId: existingIdx >= 0 && existing[existingIdx].tenantId ? existing[existingIdx].tenantId : 'default_tenant',
+        tenantId:
+          existingIdx >= 0 && existing[existingIdx].tenantId && existing[existingIdx].tenantId !== 'default_tenant'
+            ? existing[existingIdx].tenantId
+            : resolvedTenantId,
         fullName: candidateFullName,
         email: selectedEmp?.email || `${cleanMat.toLowerCase()}@personnel-mep.local`,
         phoneCountryIso: 'CI',
@@ -2481,6 +2567,12 @@ export const AutomaticHiringLetterGenerator: React.FC<{
         existing.unshift(record);
       }
       localStorage.setItem('mep_personal_employee_accounts_v1', JSON.stringify(existing));
+      onProvisionEmployeePersonalAccount?.(record);
+      fetch('/api/saas/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account: record }),
+      }).catch(() => {});
       onTriggerToast?.(
         `Contrat de Travail (${contractType}) + Compte Personnel 24h/7j activés pour ${candidateFullName} (Matricule : ${mat} | Mot de passe par défaut : ${defPwd}).`
       );
@@ -3005,6 +3097,14 @@ export const EnterpriseConnectionAuditJournal: React.FC<{
   auditLogs: any[];
   letterhead: CompanyLetterheadConfig;
 }> = ({ activeTenantId, companyName, activeAccount, accounts, auditLogs, letterhead }) => {
+  const isServerAuditor = Boolean(
+    activeAccount &&
+      (activeAccount.role === 'adgensys' ||
+        activeAccount.role === 'moas' ||
+        activeAccount.role === 'teleconseiller' ||
+        activeAccount.canActAsAdGenSys)
+  );
+
   const [serverAuditEntries, setServerAuditEntries] = useState<EnterpriseConnectionAuditEntry[]>([]);
   const [detectedClientIp, setDetectedClientIp] = useState<string>('196.201.84.112');
   const [enterpriseFilter, setEnterpriseFilter] = useState<string>('all');
@@ -3054,10 +3154,12 @@ export const EnterpriseConnectionAuditJournal: React.FC<{
       })
       .catch(() => {});
 
+    // Le Super-Admin ne doit voir que l'historique des connexions de ses collaborateurs (activeTenantId) et non ceux des autres entreprises
+    const targetTenantQuery = isServerAuditor ? 'all' : activeTenantId;
     fetch(
-      `/api/saas/connection-audit-logs?tenantId=all&role=${encodeURIComponent(
-        activeAccount?.role || 'super_admin'
-      )}`
+      `/api/saas/connection-audit-logs?tenantId=${encodeURIComponent(
+        targetTenantQuery
+      )}&role=${encodeURIComponent(activeAccount?.role || 'super_admin')}`
     )
       .then((r) => r.json())
       .then((data) => {
@@ -3067,14 +3169,54 @@ export const EnterpriseConnectionAuditJournal: React.FC<{
         }
       })
       .catch(() => {});
-  }, [activeTenantId, companyName, activeAccount, auditLogs, letterhead]);
+  }, [activeTenantId, companyName, activeAccount, auditLogs, letterhead, isServerAuditor]);
 
   const combinedEntries = useMemo<EnterpriseConnectionAuditEntry[]>(() => {
     const map = new Map<string, EnterpriseConnectionAuditEntry>();
-    serverAuditEntries.forEach((e) => map.set(e.id, e));
+    const normalizedOwnCompany = (companyName || '').trim().toLowerCase();
 
-    // Construire également les entrées à partir de tous les comptes collaborateurs et entreprises enregistrés
+    const isSameCollaboratorEnterprise = (tenantVal?: string, companyVal?: string, roleVal?: string) => {
+      if (isServerAuditor) return true;
+      // Exclure les comptes du côté serveur de la vue d'un Super-Admin d'entreprise
+      if (
+        roleVal === 'adgensys' ||
+        roleVal === 'moas' ||
+        roleVal === 'teleconseiller' ||
+        roleVal === 'consultant_operation' ||
+        roleVal === 'super_consultant_operation' ||
+        String(tenantVal || '').startsWith('system_')
+      ) {
+        return false;
+      }
+      if (tenantVal && tenantVal === activeTenantId) return true;
+      if (
+        !tenantVal &&
+        normalizedOwnCompany &&
+        (companyVal || '').trim().toLowerCase() === normalizedOwnCompany
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    serverAuditEntries.forEach((e) => {
+      if (
+        !isSameCollaboratorEnterprise(
+          e.tenantId,
+          e.companyName,
+          e.userCoordinates?.role
+        )
+      ) {
+        return;
+      }
+      map.set(e.id, e);
+    });
+
+    // Construire les entrées à partir des collaborateurs enregistrés (strictement filtrés sur l'entreprise du Super-Admin s'il n'est pas côté serveur)
     accounts.forEach((acc, idx) => {
+      if (!isSameCollaboratorEnterprise(acc.tenantId, acc.companyName, acc.role)) {
+        return;
+      }
       const id = `conn-${acc.tenantId}-${acc.id}`;
       if (!map.has(id)) {
         const isCurrent = acc.id === activeAccount?.id;
@@ -3104,7 +3246,7 @@ export const EnterpriseConnectionAuditJournal: React.FC<{
           },
           ipAddress: isCurrent ? detectedClientIp : `196.201.${40 + (idx % 50)}.${ipOctet || 18}`,
           networkInfo: isCurrent ? navigator.userAgent.slice(0, 68) : 'Poste Entreprise HTTPS TLS 1.3',
-          connectedAt: acc.createdAt || new Date().toISOString(),
+          connectedAt: (acc as any).lastLoginAt || acc.createdAt || new Date().toISOString(),
           lastActivityAt: new Date().toISOString(),
           connectionStatus: isCurrent ? 'active' : 'closed',
           actionsPerformed: (auditLogs || [])
@@ -3126,7 +3268,9 @@ export const EnterpriseConnectionAuditJournal: React.FC<{
     });
 
     return Array.from(map.values()).filter((entry) => {
-      if (enterpriseFilter !== 'all' && entry.companyName !== enterpriseFilter) return false;
+      if (!isServerAuditor && entry.tenantId !== activeTenantId) return false;
+      if (isServerAuditor && enterpriseFilter !== 'all' && entry.companyName !== enterpriseFilter)
+        return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         return (
@@ -3138,7 +3282,19 @@ export const EnterpriseConnectionAuditJournal: React.FC<{
       }
       return true;
     });
-  }, [serverAuditEntries, accounts, activeAccount, activeTenantId, companyName, letterhead, detectedClientIp, auditLogs, enterpriseFilter, searchQuery]);
+  }, [
+    serverAuditEntries,
+    accounts,
+    activeAccount,
+    activeTenantId,
+    companyName,
+    letterhead,
+    detectedClientIp,
+    auditLogs,
+    enterpriseFilter,
+    searchQuery,
+    isServerAuditor,
+  ]);
 
   const uniqueEnterprises = useMemo(
     () => Array.from(new Set(combinedEntries.map((e) => e.companyName))),
@@ -3187,14 +3343,16 @@ export const EnterpriseConnectionAuditJournal: React.FC<{
 
     printOfficialDocumentWithLetterhead({
       letterhead,
-      documentTitle: 'JOURNAL D’AUDITS DES CONNEXIONS UTILISATEURS PAR ENTREPRISE',
+      documentTitle: isServerAuditor
+        ? 'JOURNAL D’AUDITS DES CONNEXIONS UTILISATEURS PAR ENTREPRISE'
+        : `HISTORIQUE DES CONNEXIONS DES COLLABORATEURS — ${companyName.toUpperCase()}`,
       documentReference: `AUDIT-IP-${new Date().getFullYear()}-${Date.now().toString().slice(-4)}`,
       bodyHtml: `
         <table>
           <thead>
             <tr>
               <th>Entreprise &amp; Coordonnées Légales</th>
-              <th>Utilisateur &amp; Coordonnées</th>
+              <th>Collaborateur &amp; Coordonnées</th>
               <th>Adresse IP &amp; Statut</th>
               <th>Horodatage Connexion</th>
               <th>Actions Effectuées durant la Session</th>
@@ -3206,52 +3364,108 @@ export const EnterpriseConnectionAuditJournal: React.FC<{
     });
   };
 
+  const handleExportConnectionAuditCsv = () => {
+    const filterParts = [
+      enterpriseFilter !== 'all' ? `Entreprise=${enterpriseFilter}` : 'Entreprises=TOUTES',
+      searchQuery.trim() ? `Recherche=${searchQuery.trim()}` : null,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    const mappedEntries = combinedEntries.map((entry) => ({
+      id: entry.id,
+      enterpriseName: entry.companyName,
+      enterpriseIsu: entry.tenantId,
+      enterpriseCoordinates: {
+        address: entry.companyCoordinates?.address,
+        phone: entry.companyCoordinates?.phone,
+        email: entry.companyCoordinates?.email,
+        rccm: entry.companyCoordinates?.registrationNumber,
+        taxId: entry.companyCoordinates?.taxId,
+      },
+      userName: entry.userCoordinates?.fullName || 'Collaborateur',
+      userRole: entry.userCoordinates?.functionTitle || 'Utilisateur',
+      userCoordinates: {
+        email: entry.userCoordinates?.email,
+        phone: entry.userCoordinates?.phone,
+        matricule: entry.userCoordinates?.matricule,
+      },
+      ipAddress: entry.ipAddress,
+      connectionStatus: entry.connectionStatus,
+      connectedAt: entry.connectedAt,
+      actionsPerformed: entry.actionsPerformed,
+    }));
+    exportEnterpriseConnectionAuditToCSV(mappedEntries, companyName, filterParts);
+  };
+
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm space-y-4">
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-100 dark:border-slate-800 pb-4">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="px-2.5 py-0.5 rounded-md bg-slate-900 dark:bg-blue-600 text-white text-[10px] font-extrabold uppercase">
-              Cybersécurité &amp; Traçabilité Multi-Entreprises
+              {isServerAuditor
+                ? 'Cybersécurité & Traçabilité Multi-Entreprises (Côté Serveur)'
+                : `Cloisonnement Souverain Super-Admin : ${companyName}`}
             </span>
             <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono text-[11px] font-bold">
               IP Session Actuelle : {detectedClientIp}
             </span>
           </div>
           <h3 className="text-lg font-extrabold text-slate-900 dark:text-white mt-1">
-            Journal d&apos;Audits des Connexions des Utilisateurs par Entreprise (Adresses IP, Coordonnées &amp; Actions)
+            {isServerAuditor
+              ? "Journal d'Audits des Connexions des Utilisateurs par Entreprise"
+              : `Historique des Connexions des Collaborateurs de ${companyName}`}
           </h3>
           <p className="text-xs text-slate-500">
-            Traçabilité intégrale des connexions par entreprise : adresse IP de connexion, coordonnées complètes de l&apos;entreprise, coordonnées de l&apos;utilisateur et chronologie des actions effectuées.
+            {isServerAuditor
+              ? "Traçabilité intégrale des connexions par entreprise : adresse IP de connexion, coordonnées complètes de l'entreprise, coordonnées de l'utilisateur et chronologie des actions effectuées."
+              : `Isolation stricte : en tant que Super-Admin de ${companyName}, vous visualisez exclusivement l'historique des connexions de vos propres collaborateurs. Les connexions des autres entreprises demeurent strictement confidentielles et invisibles.`}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={enterpriseFilter}
-            onChange={(e) => setEnterpriseFilter(e.target.value)}
-            className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-bold"
-          >
-            <option value="all">Toutes les entreprises ({uniqueEnterprises.length})</option>
-            {uniqueEnterprises.map((ent) => (
-              <option key={ent} value={ent}>
-                Entreprise : {ent}
-              </option>
-            ))}
-          </select>
+          {isServerAuditor ? (
+            <select
+              value={enterpriseFilter}
+              onChange={(e) => setEnterpriseFilter(e.target.value)}
+              className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-bold"
+            >
+              <option value="all">Toutes les entreprises ({uniqueEnterprises.length})</option>
+              {uniqueEnterprises.map((ent) => (
+                <option key={ent} value={ent}>
+                  Entreprise : {ent}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200 text-xs font-extrabold">
+              Périmètre exclusif : Collaborateurs de {companyName} ({combinedEntries.length})
+            </span>
+          )}
 
           <input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Filtrer par IP, nom, email, entreprise..."
+            placeholder="Filtrer par IP, collaborateur, email..."
             className="rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs w-56"
           />
 
           <button
             type="button"
+            onClick={handleExportConnectionAuditCsv}
+            disabled={combinedEntries.length === 0}
+            className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+            title="Exporter directement les logs de connexion filtrés au format CSV pour les contrôles comptables et d'audit externe"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Exporter CSV Filtré ({combinedEntries.length})</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handlePrintConnectionAudit}
-            className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+            className="px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Printer className="w-3.5 h-3.5" />
             <span>Imprimer le Journal d&apos;Audit IP</span>

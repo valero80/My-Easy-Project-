@@ -36,6 +36,11 @@ import {
   OfficialCompanyLetterheadBanner,
   printOfficialDocumentWithLetterhead,
 } from './EnterpriseAdvancedOperationsSuite';
+import {
+  Classe2DepreciationEngineModal,
+  Classe2FixedAssetRecord,
+  computeClasse2AssetDepreciationSchedule,
+} from './Classe2DepreciationEngineModal';
 
 export type OfficialAccountingFiscalDocType =
   | 'bilan_comptable'
@@ -365,6 +370,80 @@ export const AccountingFiscalSuite: React.FC<AccountingFiscalSuiteProps> = ({
   const [newEntryCreditAcc, setNewEntryCreditAcc] = useState('521100');
   const [newEntryLabel, setNewEntryLabel] = useState('');
   const [newEntryAmount, setNewEntryAmount] = useState<number>(0);
+
+  const [showClasse2AmortizationModal, setShowClasse2AmortizationModal] = useState(false);
+  const classe2AssetsStorageKey = `mep_${tenantId || 'default'}_classe2_assets_v1`;
+  const [customClasse2Assets, setCustomClasse2Assets] = useState<Classe2FixedAssetRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem(classe2AssetsStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+
+  const handleAddClasse2Asset = (asset: Classe2FixedAssetRecord) => {
+    setCustomClasse2Assets((prev) => {
+      const next = [asset, ...prev];
+      try {
+        localStorage.setItem(classe2AssetsStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    onTriggerToast?.(
+      `Actif Classe 2 (${asset.accountClass2} — ${asset.designation}) ajouté au plan d’amortissement.`
+    );
+  };
+
+  const handleDeleteClasse2Asset = (assetId: string) => {
+    setCustomClasse2Assets((prev) => {
+      const next = prev.filter((a) => a.id !== assetId);
+      try {
+        localStorage.setItem(classe2AssetsStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+    onTriggerToast?.('Immobilisation Classe 2 retirée du registre personnalisé.');
+  };
+
+  const handlePostClasse2DepreciationToJournal = (
+    totalPeriodDepreciation: number,
+    breakdownSummary: string
+  ) => {
+    if (totalPeriodDepreciation <= 0) return;
+    const entry = {
+      pieceRef: `AMO-CL2-${new Date().getFullYear()}-${String(manualEntries.length + 1).padStart(3, '0')}`,
+      date: periodEndDate,
+      journalCode: 'JNL-OD',
+      accountDebit: '681100 (Dotations aux amortissements)',
+      accountCredit: '281540 (Amortissements Classe 2)',
+      label: `[Amort. Auto Classe 2] Dotation de la période — ${breakdownSummary}`,
+      debit: Number(totalPeriodDepreciation.toFixed(2)),
+      credit: Number(totalPeriodDepreciation.toFixed(2)),
+    };
+    const next = [entry, ...manualEntries];
+    setManualEntries(next);
+    try {
+      localStorage.setItem(manualEntriesKey, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    onTriggerToast?.(
+      `Dotation aux amortissements (${fmt(totalPeriodDepreciation)}) imputée au Livre-Journal (681100 → 281540).`
+    );
+    onNotify?.(
+      'Dotation Classe 2 Imputée',
+      `Écriture ${entry.pieceRef} de ${fmt(totalPeriodDepreciation)} enregistrée dans le Livre-Journal.`
+    );
+  };
 
   const statutoryVatRate = statutoryVatRateProp ?? vatRate ?? 18;
   const periodStartDate =
@@ -872,53 +951,75 @@ export const AccountingFiscalSuite: React.FC<AccountingFiscalSuiteProps> = ({
       },
     ];
 
-    // Tableau des Immobilisations & Amortissements
-    const depreciationSchedule = [
-      {
-        assetCode: 'IMM-215-01',
-        designation: 'Parc Engins de Chantier, Grues & Bétonnières Industrielles',
-        acquisitionDate: '2024-02-15',
-        ratePct: 15,
-        grossValue: Number((fixedAssetsGross * 0.48).toFixed(2)),
-        priorDepr: Number((priorDepreciation * 0.48).toFixed(2)),
-        periodDepr: Number((periodDepreciation * 0.48).toFixed(2)),
-      },
-      {
-        assetCode: 'IMM-218-02',
-        designation: 'Flotte Véhicules Utilitaires & Camions Bennes Logistiques',
-        acquisitionDate: '2024-06-10',
-        ratePct: 20,
-        grossValue: Number((fixedAssetsGross * 0.28).toFixed(2)),
-        priorDepr: Number((priorDepreciation * 0.28).toFixed(2)),
-        periodDepr: Number((periodDepreciation * 0.28).toFixed(2)),
-      },
-      {
-        assetCode: 'IMM-213-03',
-        designation: 'Infrastructure Serveurs, Parc Informatique & Licences Ingénierie',
-        acquisitionDate: '2025-01-20',
-        ratePct: 25,
-        grossValue: Number((fixedAssetsGross * 0.14).toFixed(2)),
-        priorDepr: Number((priorDepreciation * 0.14).toFixed(2)),
-        periodDepr: Number((periodDepreciation * 0.14).toFixed(2)),
-      },
-      {
-        assetCode: 'IMM-212-04',
-        designation: 'Agencements, Installations Électriques Solaires & Magasins',
-        acquisitionDate: '2025-04-05',
-        ratePct: 10,
-        grossValue: Number((fixedAssetsGross * 0.1).toFixed(2)),
-        priorDepr: Number((priorDepreciation * 0.1).toFixed(2)),
-        periodDepr: Number((periodDepreciation * 0.1).toFixed(2)),
-      },
-    ].map((item) => {
-      const cumDepr = Number((item.priorDepr + item.periodDepr).toFixed(2));
-      const netBookValue = Math.max(0, Number((item.grossValue - cumDepr).toFixed(2)));
+    // Tableau des Immobilisations & Amortissements (Classe 2)
+    const customScheduleRows = customClasse2Assets.map((asset) => {
+      const computed = computeClasse2AssetDepreciationSchedule(
+        asset,
+        periodStartDate,
+        periodEndDate
+      );
       return {
-        ...item,
-        cumDepr,
-        netBookValue,
+        assetCode: asset.assetCode,
+        designation: `${asset.designation} (${asset.accountClass2})`,
+        acquisitionDate: asset.acquisitionDate,
+        ratePct: computed.effectiveRatePct,
+        grossValue: asset.grossValue,
+        priorDepr: computed.priorDepreciation,
+        periodDepr: computed.periodDepreciation,
+        cumDepr: computed.cumulativeDepreciation,
+        netBookValue: computed.netBookValue,
       };
     });
+
+    const depreciationSchedule = [
+      ...customScheduleRows,
+      ...[
+        {
+          assetCode: 'IMM-215-01',
+          designation: 'Parc Engins de Chantier, Grues & Bétonnières Industrielles',
+          acquisitionDate: '2024-02-15',
+          ratePct: 15,
+          grossValue: Number((fixedAssetsGross * 0.48).toFixed(2)),
+          priorDepr: Number((priorDepreciation * 0.48).toFixed(2)),
+          periodDepr: Number((periodDepreciation * 0.48).toFixed(2)),
+        },
+        {
+          assetCode: 'IMM-218-02',
+          designation: 'Flotte Véhicules Utilitaires & Camions Bennes Logistiques',
+          acquisitionDate: '2024-06-10',
+          ratePct: 20,
+          grossValue: Number((fixedAssetsGross * 0.28).toFixed(2)),
+          priorDepr: Number((priorDepreciation * 0.28).toFixed(2)),
+          periodDepr: Number((periodDepreciation * 0.28).toFixed(2)),
+        },
+        {
+          assetCode: 'IMM-213-03',
+          designation: 'Infrastructure Serveurs, Parc Informatique & Licences Ingénierie',
+          acquisitionDate: '2025-01-20',
+          ratePct: 25,
+          grossValue: Number((fixedAssetsGross * 0.14).toFixed(2)),
+          priorDepr: Number((priorDepreciation * 0.14).toFixed(2)),
+          periodDepr: Number((periodDepreciation * 0.14).toFixed(2)),
+        },
+        {
+          assetCode: 'IMM-212-04',
+          designation: 'Agencements, Installations Électriques Solaires & Magasins',
+          acquisitionDate: '2025-04-05',
+          ratePct: 10,
+          grossValue: Number((fixedAssetsGross * 0.1).toFixed(2)),
+          priorDepr: Number((priorDepreciation * 0.1).toFixed(2)),
+          periodDepr: Number((periodDepreciation * 0.1).toFixed(2)),
+        },
+      ].map((item) => {
+        const cumDepr = Number((item.priorDepr + item.periodDepr).toFixed(2));
+        const netBookValue = Math.max(0, Number((item.grossValue - cumDepr).toFixed(2)));
+        return {
+          ...item,
+          cumDepr,
+          netBookValue,
+        };
+      }),
+    ];
 
     // Tableau des Flux de Trésorerie (TFT)
     const cafAutofinancement = Number(
@@ -1005,6 +1106,7 @@ export const AccountingFiscalSuite: React.FC<AccountingFiscalSuiteProps> = ({
     payslips,
     catalogItems,
     manualEntries,
+    customClasse2Assets,
   ]);
 
   const currentDocMeta =
@@ -1498,6 +1600,433 @@ export const AccountingFiscalSuite: React.FC<AccountingFiscalSuiteProps> = ({
     const msg = `${docMeta.title} généré et téléchargé en PDF officiel (${officialCurrencyCode}).`;
     onTriggerToast?.(msg);
     onNotify?.('État Comptable & Fiscal Généré', msg);
+  };
+
+  // =========================================================================
+  // GÉNÉRER RAPPORT PDF CONSOLIDÉ (TOUS LES JOURNAUX COMPTABLES + LIASSES FISCALES DE LA PÉRIODE)
+  // =========================================================================
+  const handleGenerateConsolidatedJournalsAndFiscalBundlePDF = () => {
+    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const orderedConsolidatedTypes: OfficialAccountingFiscalDocType[] = [
+      'liasse_fiscale_complete',
+      'journal_centralisateur',
+      'grand_livre',
+      'balance_6_colonnes',
+      'bilan_comptable',
+      'compte_resultat_sig',
+      'tableau_flux_tresorerie',
+      'declaration_tva',
+      'declaration_is_bic',
+      'declaration_paie_its_cnps',
+      'declaration_retenues_source',
+      'tableau_amortissements',
+    ];
+
+    orderedConsolidatedTypes.forEach((docType, pageIdx) => {
+      if (pageIdx > 0) {
+        pdf.addPage();
+      }
+      const docMeta =
+        OFFICIAL_ACCOUNTING_FISCAL_DOC_CATALOG.find((d) => d.id === docType) ||
+        OFFICIAL_ACCOUNTING_FISCAL_DOC_CATALOG[0];
+      const payload = buildDocumentTablePayload(docType);
+      const refNumber = `CONSOLIDE-${docMeta.code}-${countryCode}-${periodEndDate.replace(/-/g, '')}`;
+
+      // Bandeau officiel d'en-tête
+      pdf.setFillColor(15, 23, 42);
+      pdf.rect(0, 0, 210, 36, 'F');
+      pdf.setFillColor(16, 185, 129);
+      pdf.rect(0, 36, 210, 1.5, 'F');
+
+      let textStartX = 14;
+      if (companyLogo && companyLogo.startsWith('data:image/')) {
+        try {
+          pdf.setFillColor(255, 255, 255);
+          pdf.roundedRect(14, 6, 22, 22, 2, 2, 'F');
+          pdf.addImage(companyLogo, 'PNG', 15.5, 7.5, 19, 19);
+          textStartX = 40;
+        } catch {
+          textStartX = 14;
+        }
+      }
+
+      pdf.setTextColor(255, 255, 255);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(11.5);
+      pdf.text(
+        `RAPPORT PDF CONSOLIDÉ (${pageIdx + 1}/${orderedConsolidatedTypes.length}) — ${companyName.toUpperCase()}`,
+        textStartX,
+        13
+      );
+
+      pdf.setFontSize(8.5);
+      pdf.setTextColor(110, 231, 183);
+      pdf.text(
+        `COMPILATION JOURNAUX COMPTABLES & LIASSES FISCALES · RÉF : ${refNumber}`,
+        textStartX,
+        19
+      );
+
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(8);
+      pdf.setTextColor(203, 213, 225);
+      pdf.text(
+        `Pays : ${countryName} (${countryCode}) · Devise ISO 4217 : ${officialCurrencyCode} · Période : ${periodLabel}`,
+        textStartX,
+        25
+      );
+      pdf.text(`Cadre Légal : ${accountingStandardLabel} & ${fiscalLawLabel}`, textStartX, 30.5);
+
+      // Cadre de métadonnées de la section
+      pdf.setDrawColor(203, 213, 225);
+      pdf.setFillColor(248, 250, 252);
+      pdf.roundedRect(14, 41, 182, 20, 2, 2, 'FD');
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(10);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(`${docMeta.code} — ${docMeta.title.toUpperCase()}`, 18, 48);
+
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7.8);
+      pdf.setTextColor(71, 85, 105);
+      pdf.text(`Période sélectionnée : ${periodLabel} (${periodType})`, 18, 53.5);
+      pdf.text(`Base légale : ${docMeta.legalBasis}`, 18, 58.5);
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setTextColor(16, 185, 129);
+      pdf.text(payload.kpiSummary, 192, 53.5, { align: 'right' });
+
+      autoTable(pdf, {
+        startY: 65,
+        head: [payload.headers],
+        body: payload.rows,
+        theme: 'grid',
+        headStyles: {
+          fillColor: [15, 23, 42],
+          textColor: 255,
+          fontSize: 7.5,
+          fontStyle: 'bold',
+        },
+        bodyStyles: {
+          fontSize: 7.2,
+          textColor: [15, 23, 42],
+          cellPadding: 2.1,
+        },
+        columnStyles: {
+          0: { cellWidth: 26, fontStyle: 'bold' },
+          1: { cellWidth: 74 },
+          2: { cellWidth: 28, halign: 'right' },
+          3: { cellWidth: 26, halign: 'right' },
+          4: { cellWidth: 28, halign: 'right', fontStyle: 'bold' },
+        },
+      });
+
+      const finalY =
+        (pdf as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || 180;
+      const signY = Math.min(254, finalY + 8);
+
+      pdf.setDrawColor(203, 213, 225);
+      pdf.roundedRect(14, signY, 182, 20, 2, 2, 'S');
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.8);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text(
+        `Certification & Signature Électronique — Journaux Comptables & Liasse Fiscale (${companyName})`,
+        18,
+        signY + 6
+      );
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7);
+      pdf.setTextColor(100, 116, 139);
+      pdf.text(
+        `Compilé via module accountingFiscalSuite · Écritures du Livre-Journal : ${computedFinancialEngine.journalEntries.length} · Grands Livres : ${computedFinancialEngine.ledgerAccounts.length} comptes · Actif=Passif : ${fmt(computedFinancialEngine.totalActifNet)}`,
+        18,
+        signY + 12
+      );
+      pdf.text(
+        `Signataire : ${docCustomization?.signatoryName || docCustomization?.signatoryTitle || 'Direction Générale & Financière'} · Horodatage : ${new Date().toLocaleString('fr-FR')}`,
+        18,
+        signY + 17
+      );
+    });
+
+    const safeCompany = (companyName || 'Entreprise').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28);
+    pdf.save(
+      `Rapport_PDF_Consolide_Journaux_Et_Liasses_Fiscales_${safeCompany}_${periodStartDate}_au_${periodEndDate}.pdf`
+    );
+
+    const newArchive: GeneratedArchiveRecord = {
+      id: `arch_consol_${Date.now()}`,
+      docType: 'liasse_fiscale_complete',
+      title: 'Rapport PDF Consolidé (Tous Journaux Comptables & 12 États Liasse Fiscale)',
+      referenceNumber: `RAP-CONSOL-${countryCode}-${periodEndDate.replace(/-/g, '')}`,
+      periodLabel,
+      generatedAt: new Date().toLocaleString('fr-FR'),
+      currencyCode: officialCurrencyCode,
+      keyMetricLabel: `${computedFinancialEngine.journalEntries.length} écritures · Actif Net ${fmt(computedFinancialEngine.totalActifNet)}`,
+      keyMetricAmount: computedFinancialEngine.totalActifNet,
+    };
+    setGeneratedArchives((prev) => [newArchive, ...prev.slice(0, 19)]);
+
+    const msg = `Rapport PDF Consolidé généré avec succès (${orderedConsolidatedTypes.length} sections : Livre-Journal, Grand Livre, Balance 6 colonnes et Liasse Fiscale complète sur la période ${periodLabel}).`;
+    onTriggerToast?.(msg);
+    onNotify?.('Rapport PDF Consolidé Généré', msg);
+  };
+
+  // =========================================================================
+  // EXPORT PDF RÉCAPITULATIF COMPLET DE LA PÉRIODE SÉLECTIONNÉE (BILAN + RÉSULTAT + TVA)
+  // =========================================================================
+  const handleExportPeriodSummaryBilanResultatTvaPDF = () => {
+    const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+    const e = computedFinancialEngine;
+    const bilanPayload = buildDocumentTablePayload('bilan_comptable');
+    const resultatPayload = buildDocumentTablePayload('compte_resultat_sig');
+    const tvaPayload = buildDocumentTablePayload('declaration_tva');
+    const refNumber = `RECAP-PER-${countryCode}-${periodStartDate.replace(/-/g, '')}-${periodEndDate.replace(/-/g, '')}`;
+
+    // Bandeau Officiel d'En-Tête
+    pdf.setFillColor(15, 23, 42);
+    pdf.rect(0, 0, 210, 38, 'F');
+    pdf.setFillColor(37, 99, 235);
+    pdf.rect(0, 38, 210, 1.8, 'F');
+
+    let textStartX = 14;
+    if (companyLogo && companyLogo.startsWith('data:image/')) {
+      try {
+        pdf.setFillColor(255, 255, 255);
+        pdf.roundedRect(14, 7, 22, 22, 2, 2, 'F');
+        pdf.addImage(companyLogo, 'PNG', 15.5, 8.5, 19, 19);
+        textStartX = 40;
+      } catch {
+        textStartX = 14;
+      }
+    }
+
+    pdf.setTextColor(255, 255, 255);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(12);
+    pdf.text(
+      `RAPPORT RÉCAPITULATIF COMPLET DE LA PÉRIODE — ${companyName.toUpperCase()}`,
+      textStartX,
+      14
+    );
+
+    pdf.setFontSize(9);
+    pdf.setTextColor(147, 197, 253);
+    pdf.text(
+      `BILAN COMPTABLE · COMPTE DE RÉSULTAT (SIG) · DÉCLARATION DE TVA (${statutoryVatRate}%)`,
+      textStartX,
+      20.5
+    );
+
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(8);
+    pdf.setTextColor(203, 213, 225);
+    pdf.text(
+      `Période sélectionnée : ${periodLabel} · Pays : ${countryName} (${countryCode}) · Devise : ${officialCurrencyCode}`,
+      textStartX,
+      26.5
+    );
+    pdf.text(
+      `Référentiel : ${accountingStandardLabel} & ${fiscalLawLabel} · Réf : ${refNumber}`,
+      textStartX,
+      32
+    );
+
+    // Synthèse Exécutive des 3 Piliers (Bilan, Résultat, TVA)
+    pdf.setDrawColor(203, 213, 225);
+    pdf.setFillColor(248, 250, 252);
+    pdf.roundedRect(14, 44, 182, 24, 2, 2, 'FD');
+
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(8.5);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text(
+      `SYNTHÈSE EXÉCUTIVE DE LA PÉRIODE (${periodStartDate} AU ${periodEndDate})`,
+      18,
+      50.5
+    );
+
+    pdf.setFontSize(8);
+    pdf.setTextColor(30, 64, 175);
+    pdf.text(
+      `1. BILAN (Actif = Passif) : ${fmt(e.totalActifNet)}`,
+      18,
+      57
+    );
+    pdf.setTextColor(5, 150, 105);
+    pdf.text(
+      `2. RÉSULTAT NET : ${fmt(e.resultatNetComptable)} (CA HT : ${fmt(e.revenueHT)})`,
+      18,
+      63
+    );
+    pdf.setTextColor(180, 83, 9);
+    pdf.text(
+      `3. TVA NETTE À DÉCAISSER : ${fmt(e.netVatPayable)} (TVA Collectée : ${fmt(e.vatCollected)})`,
+      108,
+      57
+    );
+    pdf.setTextColor(71, 85, 105);
+    pdf.text(
+      `TVA Déductible : ${fmt(e.vatDeductible)} · IS/BIC : ${fmt(e.corporateTaxDue)}`,
+      108,
+      63
+    );
+
+    // Section 1 : Bilan Comptable
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(9.5);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text('I. BILAN COMPTABLE DE LA PÉRIODE SÉLECTIONNÉE (ACTIF & PASSIF)', 14, 74);
+
+    autoTable(pdf, {
+      startY: 76.5,
+      head: [bilanPayload.headers],
+      body: bilanPayload.rows,
+      theme: 'grid',
+      headStyles: {
+        fillColor: [15, 23, 42],
+        textColor: 255,
+        fontSize: 7.2,
+        fontStyle: 'bold',
+      },
+      bodyStyles: {
+        fontSize: 6.9,
+        textColor: [15, 23, 42],
+        cellPadding: 1.7,
+      },
+      columnStyles: {
+        0: { cellWidth: 25, fontStyle: 'bold' },
+        1: { cellWidth: 75 },
+        2: { cellWidth: 28, halign: 'right' },
+        3: { cellWidth: 26, halign: 'right' },
+        4: { cellWidth: 28, halign: 'right', fontStyle: 'bold' },
+      },
+    });
+
+    // Section 2 : Compte de Résultat & SIG
+    let currentY =
+      ((pdf as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || 150) + 7;
+    if (currentY > 220) {
+      pdf.addPage();
+      currentY = 18;
+    }
+
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(9.5);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text('II. COMPTE DE RÉSULTAT & SOLDES INTERMÉDIAIRES DE GESTION (SIG)', 14, currentY);
+
+    autoTable(pdf, {
+      startY: currentY + 2.5,
+      head: [resultatPayload.headers],
+      body: resultatPayload.rows,
+      theme: 'grid',
+      headStyles: {
+        fillColor: [5, 150, 105],
+        textColor: 255,
+        fontSize: 7.2,
+        fontStyle: 'bold',
+      },
+      bodyStyles: {
+        fontSize: 6.9,
+        textColor: [15, 23, 42],
+        cellPadding: 1.7,
+      },
+      columnStyles: {
+        0: { cellWidth: 25, fontStyle: 'bold' },
+        1: { cellWidth: 75 },
+        2: { cellWidth: 28, halign: 'right' },
+        3: { cellWidth: 26, halign: 'right' },
+        4: { cellWidth: 28, halign: 'right', fontStyle: 'bold' },
+      },
+    });
+
+    // Section 3 : Liquidation & Déclaration de TVA
+    currentY =
+      ((pdf as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || 220) + 7;
+    if (currentY > 215) {
+      pdf.addPage();
+      currentY = 18;
+    }
+
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(9.5);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text(
+      `III. ÉTAT RÉCAPITULATIF DE LA TVA DE LA PÉRIODE (TAUX LÉGAL : ${statutoryVatRate}%)`,
+      14,
+      currentY
+    );
+
+    autoTable(pdf, {
+      startY: currentY + 2.5,
+      head: [tvaPayload.headers],
+      body: tvaPayload.rows,
+      theme: 'grid',
+      headStyles: {
+        fillColor: [30, 64, 175],
+        textColor: 255,
+        fontSize: 7.2,
+        fontStyle: 'bold',
+      },
+      bodyStyles: {
+        fontSize: 6.9,
+        textColor: [15, 23, 42],
+        cellPadding: 1.7,
+      },
+      columnStyles: {
+        0: { cellWidth: 25, fontStyle: 'bold' },
+        1: { cellWidth: 75 },
+        2: { cellWidth: 28, halign: 'right' },
+        3: { cellWidth: 26, halign: 'right' },
+        4: { cellWidth: 28, halign: 'right', fontStyle: 'bold' },
+      },
+    });
+
+    const finalY =
+      (pdf as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || 240;
+    const signY = Math.min(262, finalY + 6);
+    pdf.setDrawColor(203, 213, 225);
+    pdf.roundedRect(14, signY, 182, 18, 2, 2, 'S');
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text(
+      `Rapport Récapitulatif Certifié (Bilan + Compte de Résultat + TVA) — ${companyName}`,
+      18,
+      signY + 6
+    );
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text(
+      `Période : ${periodLabel} · Norme : ${accountingStandardLabel} · Édité le ${new Date().toLocaleString('fr-FR')}`,
+      18,
+      signY + 12.5
+    );
+
+    const safeCompany = (companyName || 'Entreprise').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 28);
+    const fileName = `Rapport_Recapitulatif_Bilan_Resultat_TVA_${safeCompany}_${periodStartDate}_au_${periodEndDate}.pdf`;
+    pdf.save(fileName);
+
+    const newArchive: GeneratedArchiveRecord = {
+      id: `arch_recap_brt_${Date.now()}`,
+      docType: 'liasse_fiscale_complete',
+      title: 'Rapport PDF Récapitulatif de la Période (Bilan, Résultat & TVA)',
+      referenceNumber: refNumber,
+      periodLabel,
+      generatedAt: new Date().toLocaleString('fr-FR'),
+      currencyCode: officialCurrencyCode,
+      keyMetricLabel: `Bilan ${fmt(e.totalActifNet)} · Résultat ${fmt(e.resultatNetComptable)} · TVA ${fmt(e.netVatPayable)}`,
+      keyMetricAmount: e.totalActifNet,
+    };
+    setGeneratedArchives((prev) => [newArchive, ...prev.slice(0, 19)]);
+
+    const msg = `Rapport PDF récapitulatif complet de la période (${periodLabel}) généré avec succès (incluant Bilan, Compte de Résultat et TVA).`;
+    onTriggerToast?.(msg);
+    onNotify?.('Rapport PDF Récapitulatif Généré', msg);
   };
 
   // =========================================================================
@@ -2288,6 +2817,39 @@ ${xmlLines}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => {
+                setSelectedDocType('tableau_amortissements');
+                setShowClasse2AmortizationModal(true);
+                onTriggerToast?.(
+                  `Tableau d’amortissement automatique des actifs immobilisés (Classe 2) généré pour ${periodLabel}.`
+                );
+              }}
+              className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-xs cursor-pointer"
+              title="Générer automatiquement le tableau d'amortissement des actifs immobilisés basé sur la Classe 2 du plan comptable"
+            >
+              <Calculator className="w-4 h-4" />
+              <span>Générer Tableau d&apos;Amortissement (Classe 2)</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportPeriodSummaryBilanResultatTvaPDF}
+              className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-xs cursor-pointer ring-2 ring-blue-400/30"
+              title="Générer un rapport PDF récapitulatif complet de la période sélectionnée incluant le Bilan, le Compte de Résultat et la TVA"
+            >
+              <FileDown className="w-4 h-4" />
+              <span>Export PDF Récapitulatif Période (Bilan, Résultat &amp; TVA)</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleGenerateConsolidatedJournalsAndFiscalBundlePDF}
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-xs cursor-pointer"
+              title="Compiler tous les journaux comptables (Livre-Journal, Grand Livre, Balance) et toutes les liasses fiscales de la période sélectionnée dans un Rapport PDF Consolidé"
+            >
+              <FileDown className="w-4 h-4" />
+              <span>Générer Rapport PDF Consolidé</span>
+            </button>
+            <button
+              type="button"
               onClick={handlePrintAccountingJournalWithLetterhead}
               className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
             >
@@ -2591,6 +3153,39 @@ ${xmlLines}
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => {
+              setSelectedDocType('tableau_amortissements');
+              setShowClasse2AmortizationModal(true);
+              onTriggerToast?.(
+                `Tableau d’amortissement automatique des actifs immobilisés (Classe 2) généré.`
+              );
+            }}
+            className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+            title="Ouvrir le générateur automatique du tableau d'amortissement basé sur la Classe 2 du plan comptable"
+          >
+            <Calculator className="w-4 h-4" />
+            <span>Amortissement Auto (Classe 2)</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportPeriodSummaryBilanResultatTvaPDF}
+            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shadow-xs ring-2 ring-blue-400/30"
+            title="Exporter en PDF le rapport récapitulatif complet de la période sélectionnée incluant le Bilan, le Compte de Résultat et la TVA"
+          >
+            <FileDown className="w-4 h-4" />
+            <span>Export PDF Récapitulatif (Bilan, Résultat &amp; TVA)</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleGenerateConsolidatedJournalsAndFiscalBundlePDF}
+            className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shadow-xs ring-2 ring-indigo-400/30"
+            title="Utiliser le module accountingFiscalSuite pour compiler tous les journaux comptables et toutes les liasses fiscales de la période sélectionnée en un seul PDF consolidé"
+          >
+            <FileDown className="w-4 h-4" />
+            <span>Générer Rapport PDF Consolidé</span>
+          </button>
+          <button
+            type="button"
             onClick={handleExportAnnualClassesSummaryPDF}
             className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
             title="Générer un fichier PDF récapitulatif de l'ensemble des soldes des classes comptables sur l'année fiscale courante"
@@ -2863,6 +3458,72 @@ ${xmlLines}
           )}
         </div>
       </div>
+
+      {/* Modal Générateur Automatique du Tableau d'Amortissement Classe 2 */}
+      <Classe2DepreciationEngineModal
+        isOpen={showClasse2AmortizationModal}
+        onClose={() => setShowClasse2AmortizationModal(false)}
+        companyName={companyName}
+        countryName={countryName}
+        accountingStandardLabel={accountingStandardLabel}
+        officialCurrencyCode={officialCurrencyCode}
+        periodLabel={periodLabel}
+        periodStartDate={periodStartDate}
+        periodEndDate={periodEndDate}
+        assets={[
+          ...customClasse2Assets,
+          ...manualEntries
+            .filter((me) => {
+              const code = me.accountDebit.trim();
+              return code.startsWith('2') && !code.startsWith('28') && me.debit > 0;
+            })
+            .map((me, idx): Classe2FixedAssetRecord => {
+              const accDigits = me.accountDebit.replace(/\D/g, '').slice(0, 6) || '215400';
+              return {
+                id: `jnl_c2_${me.pieceRef}_${idx}`,
+                assetCode: `JNL-${accDigits.slice(0, 3)}-${idx + 1}`,
+                accountClass2: accDigits,
+                accountAmort28: `28${accDigits.slice(1, 5)}0`.slice(0, 6),
+                designation: me.label.replace(/^\[.*?\]\s*/, '') || 'Immobilisation Classe 2',
+                acquisitionDate: me.date || periodStartDate,
+                grossValue: Number(me.debit) || 0,
+                residualValue: 0,
+                usefulLifeYears: 5,
+                method: 'linear',
+                sourceOrigin: 'auto_plan_comptable',
+              };
+            }),
+          ...computedFinancialEngine.depreciationSchedule
+            .filter((d) => d.grossValue > 0)
+            .map((d): Classe2FixedAssetRecord => {
+              const accCode = d.assetCode.includes('215')
+                ? '215400'
+                : d.assetCode.includes('218')
+                ? '218200'
+                : d.assetCode.includes('213')
+                ? '213100'
+                : '244100';
+              const years = Math.max(1, Math.round(100 / (d.ratePct || 20)));
+              return {
+                id: `auto_${d.assetCode}`,
+                assetCode: d.assetCode,
+                accountClass2: accCode,
+                accountAmort28: `28${accCode.slice(1, 5)}0`.slice(0, 6),
+                designation: d.designation,
+                acquisitionDate: d.acquisitionDate,
+                grossValue: d.grossValue,
+                residualValue: 0,
+                usefulLifeYears: years,
+                method: 'linear',
+                sourceOrigin: 'auto_plan_comptable',
+              };
+            }),
+        ]}
+        onAddAsset={handleAddClasse2Asset}
+        onDeleteAsset={handleDeleteClasse2Asset}
+        onPostDepreciationToJournal={handlePostClasse2DepreciationToJournal}
+        onTriggerToast={onTriggerToast}
+      />
     </div>
   );
 };

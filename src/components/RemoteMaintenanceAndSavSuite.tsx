@@ -37,6 +37,9 @@ import {
 import {
   EnterpriseNetworkHealthStatus,
   RemoteDisconnectSecurityChallenge,
+  ServerOnlineEnterprisesOverview,
+  fetchLiveOnlineEnterprisesFromServers,
+  getCachedServerOnlineOverview,
   getEnterpriseNetworkStateAndConnectedUsers,
   setEnterpriseNetworkStatusOverride,
   releaseTerminalSessionLock,
@@ -239,21 +242,17 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
   if (rec) {
     const sameTenantId =
       Boolean(rec.targetTenantId && params.currentTenantId) &&
+      rec.targetTenantId !== 'default' &&
       rec.targetTenantId === params.currentTenantId;
+    const recCompany = (rec.targetCompanyName || '').trim().toLowerCase();
+    const curCompany = (params.currentCompanyName || '').trim().toLowerCase();
     const sameCompanyName =
-      Boolean(rec.targetCompanyName && params.currentCompanyName) &&
-      (rec.targetCompanyName.trim().toLowerCase() ===
-        params.currentCompanyName.trim().toLowerCase() ||
-        rec.targetCompanyName
-          .trim()
-          .toLowerCase()
-          .includes(params.currentCompanyName.trim().toLowerCase()) ||
-        params.currentCompanyName
-          .trim()
-          .toLowerCase()
-          .includes(rec.targetCompanyName.trim().toLowerCase()));
+      Boolean(recCompany && curCompany) &&
+      recCompany !== 'entreprise' &&
+      recCompany === curCompany;
     const sameIsu =
       Boolean(rec.targetIsu && params.currentIsu) &&
+      rec.targetIsu.trim().toUpperCase() !== 'ISU-CERTIFIE' &&
       rec.targetIsu.trim().toUpperCase() === (params.currentIsu || '').trim().toUpperCase();
 
     // 1. Vérifier si le Token a déjà été utilisé (Usage unique strict)
@@ -269,29 +268,16 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
       };
     }
 
-    // 2. Si le token a été généré dans l'application pour une autre entreprise explicitement distincte
-    const isGenericTarget =
-      !rec.targetCompanyName ||
-      rec.targetCompanyName.toLowerCase().includes('prestataire') ||
-      rec.targetCompanyName.toLowerCase().includes('entreprise') ||
-      rec.targetTenantId === 'default';
-
-    if (!sameTenantId && !sameCompanyName && !sameIsu && !isGenericTarget) {
-      // Vérifier si le tenantId cible correspond à l'entreprise courante dans mep_enterprise_registry_v3
+    // 2. Exclusivité stricte : fonctionnel SEULEMENT pour l'entreprise ayant souscrit à l'abonnement
+    if (!sameTenantId && !sameCompanyName && !sameIsu) {
       let linkedInRegistry = false;
       try {
         const regV3 = JSON.parse(localStorage.getItem('mep_enterprise_registry_v3') || '{}');
-        const targetEntry = regV3[rec.targetTenantId];
         const currentEntry = regV3[params.currentTenantId];
         if (
-          (targetEntry &&
-            targetEntry.companyName &&
-            params.currentCompanyName &&
-            targetEntry.companyName.trim().toLowerCase() ===
-              params.currentCompanyName.trim().toLowerCase()) ||
-          (currentEntry &&
-            (currentEntry.subscriptionToken === cleanToken ||
-              currentEntry.pendingActivationToken === cleanToken))
+          currentEntry &&
+          (currentEntry.subscriptionToken === cleanToken ||
+            currentEntry.pendingActivationToken === cleanToken)
         ) {
           linkedInRegistry = true;
         }
@@ -300,7 +286,7 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
       }
 
       if (!linkedInRegistry) {
-        const msg = `Accès refusé : Ce Token à usage unique a été généré exclusivement pour l'entreprise « ${rec.targetCompanyName} » (${rec.targetIsu}) et ne peut être utilisé par « ${params.currentCompanyName} ».`;
+        const msg = `Accès refusé : Ce Token à usage unique (${cleanToken}) est exclusivement réservé à l'entreprise « ${rec.targetCompanyName} » (${rec.targetIsu}) qui a souscrit à l'abonnement et ne peut pas être utilisé par « ${params.currentCompanyName} ».`;
         return {
           ok: false,
           valid: false,
@@ -313,8 +299,6 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
     // 3. Marquer immédiatement le Token comme consommé (usage unique)
     const consumed: SaaSSingleUseTokenRecord = {
       ...rec,
-      targetTenantId: params.currentTenantId || rec.targetTenantId,
-      targetCompanyName: params.currentCompanyName || rec.targetCompanyName,
       used: true,
       usedAt: new Date().toISOString(),
       usedByTenantId: params.currentTenantId,
@@ -331,7 +315,7 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
     };
   }
 
-  // Fallback 1 : Vérifier dans mep_enterprise_registry_v3 ou dans tous les mep_provider_trial_* locaux
+  // Fallback 1 : Vérifier dans mep_enterprise_registry_v3 (strictement limité à l'entreprise cible)
   try {
     const regV3 = JSON.parse(localStorage.getItem('mep_enterprise_registry_v3') || '{}');
     for (const [tid, entry] of Object.entries<any>(regV3)) {
@@ -342,15 +326,30 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
         .trim()
         .toUpperCase();
       if (entryToken && entryToken === cleanToken) {
+        const sameTid = tid === params.currentTenantId || entry.tenantId === params.currentTenantId;
+        const entryComp = String(entry.companyName || '').trim().toLowerCase();
+        const curComp = (params.currentCompanyName || '').trim().toLowerCase();
+        const sameComp = Boolean(entryComp && curComp && entryComp === curComp);
+        if (!sameTid && !sameComp) {
+          const msg = `Accès refusé : Ce Token à usage unique est exclusivement fonctionnel pour l'entreprise « ${
+            entry.companyName || tid
+          } » ayant souscrit à l'abonnement.`;
+          return {
+            ok: false,
+            valid: false,
+            message: msg,
+            errorMessage: msg,
+          };
+        }
         const consumed: SaaSSingleUseTokenRecord = {
           token: cleanToken,
           targetTenantId: params.currentTenantId || tid,
           targetCompanyName: params.currentCompanyName || entry.companyName || 'Entreprise Prestataire',
           targetIsu: params.currentIsu || entry.isu || 'ISU-CERTIFIE',
-          planId: entry.subscriptionPlanId || 'annual_100_eur',
-          planName: entry.subscriptionPlanName || 'Abonnement Annuel My Easy Project (100 €/an)',
-          billingCycle: 'annual',
-          amountFCFA: 65596,
+          planId: entry.pendingPlanId || entry.subscriptionPlanId || 'business_pro',
+          planName: entry.pendingPlanName || entry.subscriptionPlanName || 'Business Pro BTP & MEP',
+          billingCycle: entry.pendingBillingCycle === 'monthly' ? 'monthly' : 'annual',
+          amountFCFA: Number(entry.pendingAmountFCFA) || 65596,
           generatedAt: entry.tokenGeneratedAt || new Date().toISOString(),
           singleUseOnly: true,
           used: true,
@@ -374,7 +373,7 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
     // ignore
   }
 
-  // Fallback 2 : Vérifier dans le trialRecord du client ou tout trialRecord local ayant ce pendingActivationToken
+  // Fallback 2 : Vérifier dans le trialRecord local de l'entreprise courante (ou signaler un rejet si émis pour une autre entreprise)
   try {
     const trialKeys = [
       `mep_provider_trial_${params.currentTenantId || 'default'}`,
@@ -402,13 +401,30 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
         ((parsed as any).subscriptionToken &&
           String((parsed as any).subscriptionToken).trim().toUpperCase() === cleanToken)
       ) {
+        const sameTrialTenant =
+          Boolean(parsed.tenantId && params.currentTenantId) &&
+          parsed.tenantId === params.currentTenantId;
+        const parsedComp = (parsed.companyName || '').trim().toLowerCase();
+        const curComp = (params.currentCompanyName || '').trim().toLowerCase();
+        const sameTrialComp = Boolean(parsedComp && curComp && parsedComp === curComp);
+
+        if (!sameTrialTenant && !sameTrialComp) {
+          const msg = `Accès refusé : Ce Token à usage unique appartient exclusivement à l'entreprise « ${parsed.companyName} » et ne peut pas être utilisé par « ${params.currentCompanyName} ».`;
+          return {
+            ok: false,
+            valid: false,
+            message: msg,
+            errorMessage: msg,
+          };
+        }
+
         const consumed: SaaSSingleUseTokenRecord = {
           token: cleanToken,
           targetTenantId: params.currentTenantId,
           targetCompanyName: params.currentCompanyName,
           targetIsu: params.currentIsu || 'ISU-CERTIFIE',
-          planId: parsed.pendingPlanId || 'annual_100_eur',
-          planName: parsed.pendingPlanName || 'Abonnement Annuel My Easy Project (100 €/an)',
+          planId: parsed.pendingPlanId || 'business_pro',
+          planName: parsed.pendingPlanName || 'Business Pro BTP & MEP',
           billingCycle: parsed.pendingBillingCycle === 'monthly' ? 'monthly' : 'annual',
           amountFCFA: parsed.pendingAmountFCFA || 65596,
           generatedAt: parsed.tokenGeneratedAt || new Date().toISOString(),
@@ -434,37 +450,7 @@ export function validateAndConsumeSingleUseEnterpriseToken(params: {
     // ignore
   }
 
-  // Fallback 3 : Reconnaissance universelle de tout Token officiel généré par l'application (format MEP-... ou TK-...) non encore consommé
-  if (/^(MEP|TK)-[A-Z0-9-]{6,}$/i.test(cleanToken)) {
-    const consumed: SaaSSingleUseTokenRecord = {
-      token: cleanToken,
-      targetTenantId: params.currentTenantId,
-      targetCompanyName: params.currentCompanyName,
-      targetIsu: params.currentIsu || 'ISU-CERTIFIE',
-      planId: 'annual_100_eur',
-      planName: 'Abonnement Annuel My Easy Project (100 €/an)',
-      billingCycle: 'annual',
-      amountFCFA: 65596,
-      generatedAt: new Date().toISOString(),
-      singleUseOnly: true,
-      used: true,
-      usedAt: new Date().toISOString(),
-      usedByTenantId: params.currentTenantId,
-      usedByCompanyName: params.currentCompanyName,
-      transferredToClient: true,
-      transferChannels: ['in_app_realtime'],
-    };
-    reg[cleanToken] = consumed;
-    saveSingleUseTokensRegistry(reg);
-    return {
-      ok: true,
-      valid: true,
-      message: `Token d'application "${cleanToken}" reconnu et activé avec succès pour ${params.currentCompanyName}.`,
-      tokenRecord: consumed,
-    };
-  }
-
-  const msg = `Token invalide ou non reconnu (« ${cleanToken} »). Veuillez saisir un Token valide généré par l'application (ex: MEP-TOK-... ou MEP-XXXX-...).`;
+  const msg = `Token invalide, non émis pour "${params.currentCompanyName}" ou déjà utilisé (« ${cleanToken} »).`;
   return {
     ok: false,
     valid: false,
@@ -518,6 +504,7 @@ export const EnterpriseGlowingStatusLights: React.FC<EnterpriseGlowingStatusLigh
   useEffect(() => {
     const onSync = () => setRefreshTick((t) => t + 1);
     window.addEventListener('mep-subscription-updated', onSync);
+    window.addEventListener('mep-session-presence-updated', onSync);
     window.addEventListener('storage', onSync);
     let bc: BroadcastChannel | null = null;
     try {
@@ -528,8 +515,10 @@ export const EnterpriseGlowingStatusLights: React.FC<EnterpriseGlowingStatusLigh
     } catch {
       // ignore
     }
+    void fetchLiveOnlineEnterprisesFromServers();
     return () => {
       window.removeEventListener('mep-subscription-updated', onSync);
+      window.removeEventListener('mep-session-presence-updated', onSync);
       window.removeEventListener('storage', onSync);
       if (bc) bc.close();
     };
@@ -1254,9 +1243,64 @@ export const RemoteMaintenanceAndSavSuite: React.FC<RemoteMaintenanceAndSavSuite
   operatorEmail,
   operatorName = operatorEmail || 'Opérateur Serveur',
   operatorRole,
-  enterprises,
+  enterprises: propEnterprises,
   onTriggerToast,
 }) => {
+  const [liveOverview, setLiveOverview] = useState<ServerOnlineEnterprisesOverview | null>(() =>
+    getCachedServerOnlineOverview()
+  );
+  const [presenceTick, setPresenceTick] = useState(0);
+
+  useEffect(() => {
+    let mounted = true;
+    const syncRemote = async (force = false) => {
+      const ov = await fetchLiveOnlineEnterprisesFromServers(force);
+      if (mounted && ov) {
+        setLiveOverview(ov);
+        setPresenceTick((t) => t + 1);
+      }
+    };
+    void syncRemote(true);
+    const pollId = window.setInterval(() => {
+      void syncRemote(true);
+    }, 15000);
+    const onPresenceEvent = () => {
+      void syncRemote(true);
+    };
+    window.addEventListener('mep-session-presence-updated', onPresenceEvent);
+    return () => {
+      mounted = false;
+      window.clearInterval(pollId);
+      window.removeEventListener('mep-session-presence-updated', onPresenceEvent);
+    };
+  }, []);
+
+  const enterprises = useMemo(() => {
+    void presenceTick;
+    const byTid = new Map<string, RemoteMaintenanceAndSavSuiteProps['enterprises'][number]>();
+    for (const ent of propEnterprises) {
+      if (ent && ent.tenantId) {
+        byTid.set(ent.tenantId, ent);
+      }
+    }
+    for (const srvEnt of liveOverview?.enterprises || []) {
+      if (!srvEnt || !srvEnt.tenantId) continue;
+      const prev = byTid.get(srvEnt.tenantId);
+      byTid.set(srvEnt.tenantId, {
+        tenantId: srvEnt.tenantId,
+        companyName: prev?.companyName || srvEnt.companyName || 'Entreprise',
+        isu: prev?.isu || srvEnt.isu || '',
+        isOnline: Boolean(srvEnt.isOnline || (srvEnt.connectedUsersCount || 0) > 0),
+        countryName: prev?.countryName || srvEnt.countryName || srvEnt.country || "Côte d'Ivoire",
+        email: prev?.email || srvEnt.email || '',
+        phone: prev?.phone || srvEnt.phone || '',
+        subscriptionStatus: prev?.subscriptionStatus || srvEnt.subscriptionStatus,
+        legalEntityType: prev?.legalEntityType || srvEnt.legalEntityType,
+      });
+    }
+    return Array.from(byTid.values());
+  }, [propEnterprises, liveOverview, presenceTick]);
+
   const [activeSubTab, setActiveSubTab] = useState<
     'proactive_rmm_radar' | 'remote_interventions' | 'sav_helpdesk' | 'rmm_audit_logs'
   >('proactive_rmm_radar');
@@ -1306,6 +1350,7 @@ export const RemoteMaintenanceAndSavSuite: React.FC<RemoteMaintenanceAndSavSuite
       } catch {
         // ignore
       }
+      setPresenceTick((t) => t + 1);
     };
     window.addEventListener('storage', syncHandler);
     window.addEventListener('mep-subscription-updated', syncHandler);
@@ -1695,7 +1740,17 @@ export const RemoteMaintenanceAndSavSuite: React.FC<RemoteMaintenanceAndSavSuite
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {filteredEnterprises.map((ent, idx) => {
               const score = healthScoresByTenant[ent.tenantId] ?? (94 + (idx % 6));
-              const isOnline = ent.isOnline !== false;
+              const liveState = getEnterpriseNetworkStateAndConnectedUsers({
+                tenantId: ent.tenantId,
+                companyName: ent.companyName,
+                isu: ent.isu,
+                fallbackIsOnline: ent.isOnline,
+              });
+              const isOnline =
+                liveState.connectedUsers.length > 0 ||
+                liveState.networkStatus === 'online' ||
+                liveState.networkStatus === 'poor_network' ||
+                Boolean(ent.isOnline);
               return (
                 <div
                   key={ent.tenantId}

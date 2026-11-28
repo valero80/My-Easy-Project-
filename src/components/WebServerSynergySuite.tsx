@@ -40,6 +40,10 @@ import {
   EnterpriseGlowingStatusLights,
   RemoteMaintenanceAndSavSuite,
 } from './RemoteMaintenanceAndSavSuite';
+import {
+  fetchLiveOnlineEnterprisesFromServers,
+  getEnterpriseNetworkStateAndConnectedUsers,
+} from '../utils/sessionAndScheduleManager';
 
 export interface EnterpriseRegistryEntry {
   id: string;
@@ -91,25 +95,22 @@ export function isAccountAuthorizedForWebServer(account: LocalAccountRecord | nu
   const role = String(account.role || '').toLowerCase();
   const createdBy = String(account.createdByRole || '').toLowerCase();
 
-  // Exclusion absolue du Super-Admin et de tous les comptes créés par le Super-Admin
+  // Exclusion absolue du Super-Admin, des comptes créés par le Super-Admin et du Consultant Opération
   if (
     role === 'super_admin' ||
     role === 'manager' ||
     role === 'accountant' ||
     role === 'collaborator' ||
     role === 'viewer' ||
+    role === 'consultant_operation' ||
+    role === 'super_consultant_operation' ||
     createdBy === 'super_admin'
   ) {
     return false;
   }
 
   // Autorisé exclusivement aux rôles souverains et opérateurs du Serveur SaaS / Serveur Web
-  return (
-    role === 'adgensys' ||
-    role === 'moas' ||
-    role === 'teleconseiller' ||
-    role === 'consultant_operation'
-  );
+  return role === 'adgensys' || role === 'moas' || role === 'teleconseiller';
 }
 
 interface WebServerSynergySuiteProps {
@@ -236,7 +237,10 @@ export const WebServerSynergySuite: React.FC<WebServerSynergySuiteProps> = ({
     [activeAccount.email, activeAccount.role]
   );
 
-  // Compilation exhaustive de toutes les entreprises créées dans My Easy Project
+  const [remoteEnterprises, setRemoteEnterprises] = useState<EnterpriseRegistryEntry[]>([]);
+  const [remoteIdentities, setRemoteIdentities] = useState<EnterpriseDigitalIdentityRecord[]>([]);
+
+  // Compilation exhaustive de toutes les entreprises créées dans My Easy Project (Local + Serveur Temps Réel)
   const allEnterprises = useMemo<EnterpriseRegistryEntry[]>(() => {
     void refreshTick;
     const baseList = getSuperAdminEnterpriseNetwork();
@@ -348,7 +352,7 @@ export const WebServerSynergySuite: React.FC<WebServerSynergySuiteProps> = ({
 
     try {
       const storedIdentities = getStoredDigitalIdentitiesMemory();
-      for (const rec of Object.values(storedIdentities)) {
+      for (const rec of [...Object.values(storedIdentities), ...remoteIdentities]) {
         if (!rec || !rec.companyName) continue;
         const norm = rec.companyName.trim().toLowerCase();
         if (!mapByNormName.has(norm)) {
@@ -370,18 +374,36 @@ export const WebServerSynergySuite: React.FC<WebServerSynergySuiteProps> = ({
       // ignore
     }
 
+    for (const rEnt of remoteEnterprises) {
+      if (!rEnt || !rEnt.companyName) continue;
+      const norm = rEnt.companyName.trim().toLowerCase();
+      const existing = mapByNormName.get(norm);
+      mapByNormName.set(norm, {
+        ...(existing || {}),
+        ...rEnt,
+        id: rEnt.id || existing?.id || `ent_${norm}`,
+      });
+    }
+
     return Array.from(mapByNormName.values()).sort((a, b) =>
       a.companyName.localeCompare(b.companyName, 'fr')
     );
-  }, [refreshTick]);
+  }, [refreshTick, remoteEnterprises, remoteIdentities]);
 
   const digitalIdentitiesList = useMemo<EnterpriseDigitalIdentityRecord[]>(() => {
     void refreshTick;
-    const map = getStoredDigitalIdentitiesMemory();
+    const map: Record<string, EnterpriseDigitalIdentityRecord> = {
+      ...getStoredDigitalIdentitiesMemory(),
+    };
+    for (const rec of remoteIdentities) {
+      if (rec && rec.tenantId) {
+        map[rec.tenantId] = rec;
+      }
+    }
     return Object.values(map).sort((a, b) =>
       (a.companyName || '').localeCompare(b.companyName || '', 'fr')
     );
-  }, [refreshTick]);
+  }, [refreshTick, remoteIdentities]);
 
   const handleTriggerAutoBackfillIdentities = useCallback(
     async (silent = false) => {
@@ -409,19 +431,22 @@ export const WebServerSynergySuite: React.FC<WebServerSynergySuiteProps> = ({
     [appendOrchestrationLog, isAuthorized, onTriggerToast]
   );
 
-  // Synchronisation avec le backend /api/web-server/overview
+  // Synchronisation avec le backend /api/web-server/overview et /api/servers/online-enterprises
   const syncWebServerOverviewWithBackend = useCallback(async () => {
     if (!isAuthorized) return;
     setIsSyncingWithBackend(true);
     try {
-      const response = await fetch('/api/web-server/overview', {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-operator-role': activeAccount.role,
-          'x-created-by-role': activeAccount.createdByRole || '',
-        },
-      });
+      const [response, liveOverview] = await Promise.all([
+        fetch('/api/web-server/overview', {
+          method: 'GET',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-operator-role': activeAccount.role,
+            'x-created-by-role': activeAccount.createdByRole || '',
+          },
+        }),
+        fetchLiveOnlineEnterprisesFromServers(true),
+      ]);
       if (response.ok) {
         const data = await response.json();
         if (data?.ok && Array.isArray(data.enterprises)) {
@@ -440,8 +465,45 @@ export const WebServerSynergySuite: React.FC<WebServerSynergySuiteProps> = ({
             }
             return next;
           });
+          setRemoteEnterprises(
+            data.enterprises.map((ent: any) => ({
+              id: ent.tenantId || ent.id,
+              isu: ent.isu || ent.enterpriseISU || '',
+              companyName: ent.companyName,
+              countryCode: ent.countryCode || 'CI',
+              superAdminEmail:
+                ent.ownerSuperAdminEmail || ent.email || ent.superAdminEmail || 'direction@entreprise.com',
+              superAdminName: ent.representativeName || ent.companyName,
+              legalForm: ent.legalForm || ent.activitySector || 'SARL',
+              createdAt: ent.createdAt,
+              updatedAt: ent.updatedAt,
+              subscriptionSuspended: Boolean(ent.subscriptionSuspended),
+            }))
+          );
+        }
+        if (Array.isArray(data?.digitalIdentities)) {
+          setRemoteIdentities(data.digitalIdentities);
+        }
+      } else if (liveOverview) {
+        setRemoteEnterprises(
+          liveOverview.enterprises.map((ent: any) => ({
+            id: ent.tenantId || ent.id,
+            isu: ent.isu || '',
+            companyName: ent.companyName,
+            countryCode: ent.countryCode || 'CI',
+            superAdminEmail: ent.email || 'direction@entreprise.com',
+            superAdminName: ent.representativeName || ent.companyName,
+            legalForm: ent.legalForm || 'SARL',
+            createdAt: ent.createdAt,
+            updatedAt: ent.updatedAt,
+            subscriptionSuspended: Boolean(ent.subscriptionSuspended),
+          }))
+        );
+        if (Array.isArray(liveOverview.digitalIdentities)) {
+          setRemoteIdentities(liveOverview.digitalIdentities as EnterpriseDigitalIdentityRecord[]);
         }
       }
+      setRefreshTick((t) => t + 1);
     } catch {
       // Mode autonome local en cas d'indisponibilité réseau momentanée
     } finally {
@@ -452,6 +514,19 @@ export const WebServerSynergySuite: React.FC<WebServerSynergySuiteProps> = ({
   useEffect(() => {
     syncWebServerOverviewWithBackend();
     void handleTriggerAutoBackfillIdentities(true);
+    const pollId = window.setInterval(() => {
+      void syncWebServerOverviewWithBackend();
+    }, 15000);
+    const onPresence = () => {
+      void fetchLiveOnlineEnterprisesFromServers(true).then(() =>
+        setRefreshTick((t) => t + 1)
+      );
+    };
+    window.addEventListener('mep-session-presence-updated', onPresence);
+    return () => {
+      window.clearInterval(pollId);
+      window.removeEventListener('mep-session-presence-updated', onPresence);
+    };
   }, [syncWebServerOverviewWithBackend, handleTriggerAutoBackfillIdentities]);
 
   // Récupération ou initialisation de l'état de contrôle Serveur Web d'une entreprise
@@ -1085,48 +1160,67 @@ export const WebServerSynergySuite: React.FC<WebServerSynergySuiteProps> = ({
                         </td>
 
                         <td className="py-3 px-3">
-                          <div className="space-y-1.5">
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-bold text-[11px] ${
-                                ctrl.virtualHostState === 'online'
-                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
-                                  : ctrl.virtualHostState === 'maintenance'
-                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
-                                  : ctrl.virtualHostState === 'throttled'
-                                  ? 'bg-orange-100 text-orange-800 dark:bg-orange-950/70 dark:text-orange-300 border border-orange-300 dark:border-orange-800'
-                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300 border border-rose-300 dark:border-rose-800'
-                              }`}
-                            >
-                              <span
-                                className={`w-2 h-2 rounded-full ${
-                                  ctrl.virtualHostState === 'online'
-                                    ? 'bg-emerald-500'
+                          {(() => {
+                            const liveState = getEnterpriseNetworkStateAndConnectedUsers({
+                              tenantId: ent.id || key,
+                              companyName: ent.companyName,
+                              isu: ent.isu,
+                            });
+                            const isOnlineLive =
+                              liveState.connectedUsers.length > 0 ||
+                              liveState.networkStatus === 'online' ||
+                              liveState.networkStatus === 'poor_network';
+                            return (
+                              <div className="space-y-1.5">
+                                <span
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-bold text-[11px] ${
+                                    ctrl.virtualHostState === 'isolated'
+                                      ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300 border border-rose-300 dark:border-rose-800'
+                                      : ctrl.virtualHostState === 'maintenance'
+                                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
+                                      : ctrl.virtualHostState === 'throttled'
+                                      ? 'bg-orange-100 text-orange-800 dark:bg-orange-950/70 dark:text-orange-300 border border-orange-300 dark:border-orange-800'
+                                      : isOnlineLive
+                                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
+                                      : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-300 dark:border-slate-700'
+                                  }`}
+                                >
+                                  <span
+                                    className={`w-2 h-2 rounded-full ${
+                                      ctrl.virtualHostState === 'isolated'
+                                        ? 'bg-rose-500'
+                                        : ctrl.virtualHostState === 'maintenance'
+                                        ? 'bg-amber-500'
+                                        : ctrl.virtualHostState === 'throttled'
+                                        ? 'bg-orange-500'
+                                        : isOnlineLive
+                                        ? 'bg-emerald-500'
+                                        : 'bg-rose-500'
+                                    }`}
+                                  />
+                                  {ctrl.virtualHostState === 'isolated'
+                                    ? 'ISOLÉ / SUSPENDU SAAS'
                                     : ctrl.virtualHostState === 'maintenance'
-                                    ? 'bg-amber-500'
+                                    ? 'MAINTENANCE WEB'
                                     : ctrl.virtualHostState === 'throttled'
-                                    ? 'bg-orange-500'
-                                    : 'bg-rose-500'
-                                }`}
-                              />
-                              {ctrl.virtualHostState === 'online'
-                                ? 'EN LIGNE (ACTIF)'
-                                : ctrl.virtualHostState === 'maintenance'
-                                ? 'MAINTENANCE WEB'
-                                : ctrl.virtualHostState === 'throttled'
-                                ? 'DÉBIT LIMITÉ'
-                                : 'ISOLÉ / SUSPENDU SAAS'}
-                            </span>
-                            <EnterpriseGlowingStatusLights
-                              tenantId={ent.id || key}
-                              companyName={ent.companyName}
-                              isu={ent.isu}
-                              isOnline={ctrl.virtualHostState === 'online'}
-                              email={ent.superAdminEmail}
-                              allowInlineSubscription={true}
-                              onSubscriptionChanged={() => setRefreshTick((t) => t + 1)}
-                              onTriggerToast={onTriggerToast}
-                            />
-                          </div>
+                                    ? 'DÉBIT LIMITÉ'
+                                    : isOnlineLive
+                                    ? `EN LIGNE (${liveState.connectedUsers.length} session${liveState.connectedUsers.length > 1 ? 's' : ''})`
+                                    : 'VHOST PRÊT · HORS-LIGNE'}
+                                </span>
+                                <EnterpriseGlowingStatusLights
+                                  tenantId={ent.id || key}
+                                  companyName={ent.companyName}
+                                  isu={ent.isu}
+                                  isOnline={isOnlineLive}
+                                  email={ent.superAdminEmail}
+                                  allowInlineSubscription={true}
+                                  onSubscriptionChanged={() => setRefreshTick((t) => t + 1)}
+                                  onTriggerToast={onTriggerToast}
+                                />
+                              </div>
+                            );
+                          })()}
                         </td>
 
                         <td className="py-3 px-3">

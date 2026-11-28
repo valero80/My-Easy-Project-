@@ -38,11 +38,19 @@ import {
 } from '../utils/countries';
 import {
   SAAS_SUBSCRIPTION_PLANS,
+  getSaaSSubscriptionPlans,
+  saveSaaSSubscriptionPlansToStorage,
+  resetSaaSSubscriptionPlansToDefault,
   getOrInitializeProviderTrialRecord,
   generateSaaSSubscriptionToken,
   ProviderTrialRecord,
   SubscriptionPlanOption,
+  SaaSSubscriptionPaymentSubmissionRecord,
+  getSaaSSubscriptionPaymentSubmissions,
+  saveSaaSSubscriptionPaymentSubmission,
+  syncActivatedSubscriptionToClientStorage,
 } from './ProfitabilityAndTrialSuite';
+import { AdGenSysSubscriptionCatalogEditor } from './AdGenSysSubscriptionCatalogEditor';
 import {
   autoBackfillExistingEnterprisesToServerMemories,
   getStoredDigitalIdentitiesMemory,
@@ -54,6 +62,13 @@ import {
   recordTokenTransferToClient,
   broadcastSubscriptionSyncEvent,
 } from './RemoteMaintenanceAndSavSuite';
+import {
+  fetchLiveOnlineEnterprisesFromServers,
+  getCachedServerOnlineOverview,
+  getEnterpriseNetworkStateAndConnectedUsers,
+} from '../utils/sessionAndScheduleManager';
+import { AdGenSysMoasCopunHub } from './AdGenSysMoasCopunHub';
+import { generateUniqueCopunCode } from '../utils/copunService';
 
 export interface InspectedEnterpriseSession {
   tenantId: string;
@@ -106,7 +121,7 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
   const role = activeAccount.role;
   const isAdGenSys = role === 'adgensys' || Boolean(activeAccount.canActAsAdGenSys);
   const isMoas = role === 'moas';
-  const isOperatorSubRole = role === 'teleconseiller' || role === 'consultant_operation';
+  const isOperatorSubRole = role === 'teleconseiller';
 
   const [activeSection, setActiveSection] = useState<
     | 'enterprise_directory'
@@ -116,6 +131,7 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
     | 'database_purge'
     | 'moas_management'
     | 'operator_management'
+    | 'consultants_copun'
     | 'saas_subscriptions'
   >('enterprise_directory');
   const [directoryEntityFilter, setDirectoryEntityFilter] = useState<
@@ -193,6 +209,141 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
   const [isSyncingServerMemories, setIsSyncingServerMemories] = useState(false);
   const [confirmDeleteTenantId, setConfirmDeleteTenantId] = useState<string | null>(null);
   const [deletedTenantIdsLocal, setDeletedTenantIdsLocal] = useState<Set<string>>(new Set());
+  const [clientPaymentSubmissions, setClientPaymentSubmissions] = useState<
+    SaaSSubscriptionPaymentSubmissionRecord[]
+  >(() => getSaaSSubscriptionPaymentSubmissions());
+  const [expandedSubmissionId, setExpandedSubmissionId] = useState<string | null>(null);
+
+  // 5. State for AdGenSys Exclusive Management of Subscription Plans & Options
+  const [editableSubscriptionPlans, setEditableSubscriptionPlans] = useState<
+    SubscriptionPlanOption[]
+  >(() => getSaaSSubscriptionPlans());
+  const [showAdGenSysPlanEditor, setShowAdGenSysPlanEditor] = useState<boolean>(true);
+  const [newOptionInputs, setNewOptionInputs] = useState<Record<string, string>>({});
+  const [newPlanName, setNewPlanName] = useState('');
+  const [newPlanBadge, setNewPlanBadge] = useState('Offre Sur-Mesure');
+  const [newPlanTargetEntity, setNewPlanTargetEntity] = useState(
+    'Entreprises BTP, Bureaux d’Études & Filiales'
+  );
+  const [newPlanMonthlyPrice, setNewPlanMonthlyPrice] = useState<number>(95000);
+  const [newPlanAnnualPrice, setNewPlanAnnualPrice] = useState<number>(950000);
+  const [newPlanMaxProjects, setNewPlanMaxProjects] = useState('Projets illimités');
+  const [newPlanMaxUsers, setNewPlanMaxUsers] = useState('30 utilisateurs');
+  const [newPlanInitialFeatures, setNewPlanInitialFeatures] = useState(
+    'Devis & Factures illimités | Suivi budgétaire temps réel | Consolidation multi-projets'
+  );
+
+  const handleUpdatePlanField = (
+    planId: string,
+    field: keyof SubscriptionPlanOption,
+    value: any
+  ) => {
+    setEditableSubscriptionPlans((prev) =>
+      prev.map((p) => (p.id === planId ? { ...p, [field]: value } : p))
+    );
+  };
+
+  const handleUpdatePlanFeatureText = (planId: string, featureIdx: number, text: string) => {
+    setEditableSubscriptionPlans((prev) =>
+      prev.map((p) => {
+        if (p.id !== planId) return p;
+        const nextFeatures = [...p.features];
+        nextFeatures[featureIdx] = text;
+        return { ...p, features: nextFeatures };
+      })
+    );
+  };
+
+  const handleRemovePlanFeature = (planId: string, featureIdx: number) => {
+    setEditableSubscriptionPlans((prev) =>
+      prev.map((p) => {
+        if (p.id !== planId) return p;
+        return { ...p, features: p.features.filter((_, idx) => idx !== featureIdx) };
+      })
+    );
+  };
+
+  const handleAddPlanFeature = (planId: string) => {
+    const text = (newOptionInputs[planId] || '').trim();
+    if (!text) return;
+    setEditableSubscriptionPlans((prev) =>
+      prev.map((p) => (p.id === planId ? { ...p, features: [...p.features, text] } : p))
+    );
+    setNewOptionInputs((prev) => ({ ...prev, [planId]: '' }));
+  };
+
+  const handleSaveAllSubscriptionPlans = () => {
+    if (!isAdGenSys) {
+      onTriggerToast(
+        "Accès refusé : seul l'AdGenSys est habilité à modifier les formules d'abonnement et options."
+      );
+      return;
+    }
+    const saved = saveSaaSSubscriptionPlansToStorage(editableSubscriptionPlans);
+    setEditableSubscriptionPlans([...saved]);
+    setSubscriptionRefreshTick((t) => t + 1);
+    onTriggerToast(
+      `Formules d'abonnement (${saved.length}) et options associées sauvegardées et diffusées par l'AdGenSys.`
+    );
+  };
+
+  const handleAddNewSubscriptionPlan = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdGenSys) return;
+    if (!newPlanName.trim()) {
+      onTriggerToast("Veuillez saisir le nom de la nouvelle formule d'abonnement.");
+      return;
+    }
+    const parsedFeatures = newPlanInitialFeatures
+      .split('|')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const createdPlan: SubscriptionPlanOption = {
+      id: `plan_${Date.now().toString(36)}`,
+      name: newPlanName.trim(),
+      badge: newPlanBadge.trim() || 'Nouvelle Formule',
+      targetEntity: newPlanTargetEntity.trim() || 'PME & Entreprises',
+      monthlyPriceFCFA: Math.max(0, Number(newPlanMonthlyPrice) || 0),
+      annualPriceFCFA: Math.max(0, Number(newPlanAnnualPrice) || 0),
+      maxProjects: newPlanMaxProjects.trim() || 'Projets illimités',
+      maxUsers: newPlanMaxUsers.trim() || 'Utilisateurs illimités',
+      features:
+        parsedFeatures.length > 0
+          ? parsedFeatures
+          : ['Accès complet aux modules Projets, Devis, Factures & Comptabilité'],
+      accentColor: 'from-indigo-600 to-purple-700',
+    };
+    const nextList = [...editableSubscriptionPlans, createdPlan];
+    const saved = saveSaaSSubscriptionPlansToStorage(nextList);
+    setEditableSubscriptionPlans([...saved]);
+    setNewPlanName('');
+    setSubscriptionRefreshTick((t) => t + 1);
+    onTriggerToast(
+      `Nouvelle formule d'abonnement « ${createdPlan.name} » ajoutée et publiée par l'AdGenSys.`
+    );
+  };
+
+  const handleDeleteSubscriptionPlan = (planId: string) => {
+    if (!isAdGenSys) return;
+    if (editableSubscriptionPlans.length <= 1) {
+      onTriggerToast("Au moins une formule d'abonnement doit rester active.");
+      return;
+    }
+    const target = editableSubscriptionPlans.find((p) => p.id === planId);
+    const nextList = editableSubscriptionPlans.filter((p) => p.id !== planId);
+    const saved = saveSaaSSubscriptionPlansToStorage(nextList);
+    setEditableSubscriptionPlans([...saved]);
+    setSubscriptionRefreshTick((t) => t + 1);
+    onTriggerToast(`Formule « ${target?.name || planId} » supprimée du catalogue SaaS.`);
+  };
+
+  const handleResetSubscriptionPlans = () => {
+    if (!isAdGenSys) return;
+    const defaults = resetSaaSSubscriptionPlansToDefault();
+    setEditableSubscriptionPlans([...defaults]);
+    setSubscriptionRefreshTick((t) => t + 1);
+    onTriggerToast("Catalogue des formules d'abonnement restauré aux valeurs par défaut.");
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -201,10 +352,417 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
         setSubscriptionRefreshTick((t) => t + 1);
       }
     });
+
+    const refreshSubmissions = async () => {
+      const localList = getSaaSSubscriptionPaymentSubmissions();
+      try {
+        const res = await fetch('/api/saas/subscriptions/payment-submissions');
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data?.submissions)) {
+            const byId = new Map<string, SaaSSubscriptionPaymentSubmissionRecord>();
+            [...data.submissions, ...localList].forEach((item: any) => {
+              if (item && item.id && !byId.has(item.id)) {
+                byId.set(item.id, item);
+              }
+            });
+            if (mounted) {
+              setClientPaymentSubmissions(Array.from(byId.values()));
+            }
+            return;
+          }
+        }
+      } catch {
+        // fallback to local
+      }
+      if (mounted) {
+        setClientPaymentSubmissions(localList);
+      }
+    };
+
+    const refreshLiveServerPresence = async () => {
+      try {
+        await fetchLiveOnlineEnterprisesFromServers(true);
+        if (mounted) {
+          setSubscriptionRefreshTick((t) => t + 1);
+        }
+      } catch {
+        // ignore network hiccup
+      }
+    };
+
+    void refreshSubmissions();
+    void refreshLiveServerPresence();
+    const poll = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refreshSubmissions();
+      void refreshLiveServerPresence();
+    }, 15000);
+    const onSubUpdated = () => {
+      void refreshSubmissions();
+      if (mounted) setSubscriptionRefreshTick((t) => t + 1);
+    };
+    const onPresenceUpdated = () => {
+      void refreshLiveServerPresence();
+    };
+    window.addEventListener('mep-subscription-updated', onSubUpdated);
+    window.addEventListener('mep-session-presence-updated', onPresenceUpdated);
+    window.addEventListener('storage', onSubUpdated);
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel('mep_saas_subscription_realtime_channel_v1');
+        bc.onmessage = (ev) => {
+          const payload = ev?.data;
+          if (
+            payload?.type === 'CLIENT_PAYMENT_SUBMISSION_RECEIVED' ||
+            payload?.type === 'SAAS_DIRECT_ACTIVATION' ||
+            payload?.type === 'TOKEN_TRANSFERRED' ||
+            payload?.type === 'TOKEN_CONSUMED_ACTIVATED'
+          ) {
+            void refreshSubmissions();
+            setSubscriptionRefreshTick((t) => t + 1);
+          }
+        };
+      }
+    } catch {
+      // ignore
+    }
+
+    let sse: EventSource | null = null;
+    try {
+      if (typeof EventSource !== 'undefined') {
+        sse = new EventSource('/api/messaging/stream');
+        const handleSsePayload = (rawData: string) => {
+          try {
+            const parsed = JSON.parse(rawData);
+            if (
+              parsed?.type === 'client_subscription_payment_in_app' ||
+              parsed?.type === 'saas_token_transmitted_to_enterprise' ||
+              parsed?.type === 'saas_subscription_activated'
+            ) {
+              if (parsed?.submission?.id) {
+                saveSaaSSubscriptionPaymentSubmission(parsed.submission);
+              }
+              void refreshSubmissions();
+              setSubscriptionRefreshTick((t) => t + 1);
+            } else if (parsed?.type === 'session_presence_updated') {
+              void refreshLiveServerPresence();
+            }
+          } catch {
+            // ignore
+          }
+        };
+        sse.onmessage = (ev) => handleSsePayload(ev.data);
+        sse.addEventListener('session_presence_updated', () => {
+          void refreshLiveServerPresence();
+        });
+      }
+    } catch {
+      // ignore
+    }
+
     return () => {
       mounted = false;
+      window.clearInterval(poll);
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (sse) {
+        try {
+          sse.close();
+        } catch {
+          // ignore
+        }
+      }
+      window.removeEventListener('storage', onSubUpdated);
+      window.removeEventListener('mep-subscription-updated', onSubUpdated);
+      window.removeEventListener('mep-session-presence-updated', onPresenceUpdated);
     };
   }, []);
+
+  // Gestion par l'AdGenSys des numéros de destination des fonds (ORANGE MONEY : +237695674932 | MTN MOBILE MONEY : +237679243300)
+  const [adGenSysOmDestination, setAdGenSysOmDestination] = useState<string>(() => {
+    try {
+      const raw = localStorage.getItem('mep_adgensys_destination_numbers_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.orangeMoneyDestination) return String(parsed.orangeMoneyDestination);
+      }
+    } catch {
+      // ignore
+    }
+    return '+237695674932';
+  });
+  const [adGenSysMtnDestination, setAdGenSysMtnDestination] = useState<string>(() => {
+    try {
+      const raw = localStorage.getItem('mep_adgensys_destination_numbers_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.mtnMoMoDestination) return String(parsed.mtnMoMoDestination);
+      }
+    } catch {
+      // ignore
+    }
+    return '+237679243300';
+  });
+  const [destinationNumbersUpdatedAt, setDestinationNumbersUpdatedAt] = useState<string>('');
+
+  useEffect(() => {
+    fetch('/api/saas/subscriptions/destination-numbers')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.orangeMoneyDestination) setAdGenSysOmDestination(String(data.orangeMoneyDestination));
+        if (data?.mtnMoMoDestination) setAdGenSysMtnDestination(String(data.mtnMoMoDestination));
+        if (data?.updatedAt) setDestinationNumbersUpdatedAt(String(data.updatedAt));
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleSaveAdGenSysDestinationNumbers = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdGenSys) {
+      onTriggerToast(
+        "Accès refusé : Seul l'Administrateur Général des Systèmes (AdGenSys) peut changer les numéros de destination des fonds."
+      );
+      return;
+    }
+    const cleanOm = adGenSysOmDestination.trim() || '+237695674932';
+    const cleanMtn = adGenSysMtnDestination.trim() || '+237679243300';
+    setAdGenSysOmDestination(cleanOm);
+    setAdGenSysMtnDestination(cleanMtn);
+
+    const payload = {
+      orangeMoneyDestination: cleanOm,
+      mtnMoMoDestination: cleanMtn,
+      updatedBy: `${activeAccount.fullName} (${activeAccount.email})`,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      localStorage.setItem('mep_adgensys_destination_numbers_v1', JSON.stringify(payload));
+      window.dispatchEvent(new Event('mep-destination-numbers-updated'));
+      if (typeof BroadcastChannel !== 'undefined') {
+        const bc = new BroadcastChannel('mep_saas_subscription_realtime_channel_v1');
+        bc.postMessage({
+          type: 'adgensys_destination_numbers_updated',
+          ...payload,
+        });
+        bc.close();
+      }
+    } catch {
+      // ignore
+    }
+
+    try {
+      const res = await fetch('/api/saas/subscriptions/destination-numbers', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Operator-Role': activeAccount.role,
+        },
+        body: JSON.stringify({
+          operatorRole: activeAccount.role,
+          ...payload,
+        }),
+      });
+      if (res.ok) {
+        const srv = await res.json();
+        if (srv?.updatedAt) setDestinationNumbersUpdatedAt(String(srv.updatedAt));
+      }
+    } catch {
+      // ignore offline
+    }
+
+    onTriggerToast(
+      `Numéros de destination des fonds mis à jour par l'AdGenSys : ORANGE MONEY = ${cleanOm} | MTN MOBILE MONEY = ${cleanMtn}.`
+    );
+  };
+
+  const handleApproveAndActivateClientPaymentSubmission = async (
+    sub: SaaSSubscriptionPaymentSubmissionRecord
+  ) => {
+    const nowIso = new Date().toISOString();
+    const approvedSub: SaaSSubscriptionPaymentSubmissionRecord = {
+      ...sub,
+      status: 'approved_activated',
+      approvedAt: nowIso,
+      approvedByEmail: activeAccount.email,
+      approvedByRole: activeAccount.role,
+    };
+
+    saveSaaSSubscriptionPaymentSubmission(approvedSub);
+    setClientPaymentSubmissions((prev) =>
+      prev.map((s) => (s.id === sub.id ? approvedSub : s))
+    );
+
+    try {
+      localStorage.setItem(
+        `mep_enterprise_cloud_storage_gb_${sub.tenantId || 'default'}`,
+        String(sub.selectedStorageCapacityGb || 5)
+      );
+    } catch {
+      // ignore
+    }
+
+    try {
+      await fetch('/api/saas/subscriptions/approve-payment-submission', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          submissionId: sub.id,
+          submission: approvedSub,
+          approvedByEmail: activeAccount.email,
+          approvedByRole: activeAccount.role,
+        }),
+      });
+    } catch {
+      // ignore offline
+    }
+
+    const baseTrial = getOrInitializeProviderTrialRecord(
+      sub.tenantId,
+      sub.companyName || 'Entreprise',
+      'moral'
+    );
+    const updatedTrial: ProviderTrialRecord = {
+      ...baseTrial,
+      simulatedDayOffset: null,
+      subscriptionStatus: 'subscribed_paid',
+      subscribedPlanId: sub.planId,
+      subscribedPlanName: sub.planName,
+      subscribedBillingCycle: sub.billingCycle,
+      subscribedAmountFCFA: sub.amountFCFA,
+      subscribedAt: nowIso,
+      pendingActivationToken: undefined,
+      tokenTransmittedToEnterprise: false,
+      activatedVia: 'saas_server_direct',
+      activatedByAuthorizedUser: `${activeAccount.fullName} (${activeAccount.email})`,
+      selectedStorageCapacityGb: sub.selectedStorageCapacityGb,
+      selectedExtraUsersPackId: sub.selectedExtraUsersPackId,
+      selectedMultiSiteOptionId: sub.selectedMultiSiteOptionId,
+      selectedModularAddonIds: sub.selectedModularAddonIds,
+      pendingPaymentSubmission: approvedSub,
+    };
+
+    syncActivatedSubscriptionToClientStorage(updatedTrial);
+    broadcastSubscriptionSyncEvent({
+      type: 'SAAS_DIRECT_ACTIVATION',
+      tenantId: sub.tenantId,
+      companyName: sub.companyName,
+      planName: sub.planName,
+      status: 'subscribed_paid',
+    });
+    setSubscriptionRefreshTick((t) => t + 1);
+    onTriggerToast(
+      `Abonnement « ${sub.planName} » (${sub.billingCycle === 'annual' ? 'Annuel' : 'Mensuel'}, Stockage ${sub.selectedStorageLabel}, ${sub.amountFCFA.toLocaleString('fr-FR')} FCFA) activé directement depuis le Serveur SaaS par ${activeAccount.fullName} pour « ${sub.companyName} ».`
+    );
+  };
+
+  const handleIssueSingleUseTokenFromSubmission = async (
+    sub: SaaSSubscriptionPaymentSubmissionRecord
+  ) => {
+    const nowIso = new Date().toISOString();
+    let generatedToken = generateSaaSSubscriptionToken(sub.tenantId, sub.planId);
+
+    try {
+      const res = await fetch('/api/saas/subscriptions/subscribe-generate-token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          submissionId: sub.id,
+          tenantId: sub.tenantId,
+          companyName: sub.companyName,
+          isu: sub.isu,
+          planId: sub.planId,
+          planName: sub.planName,
+          billingCycle: sub.billingCycle,
+          amountFCFA: sub.amountFCFA,
+          selectedStorageCapacityGb: sub.selectedStorageCapacityGb,
+          selectedExtraUsersPackId: sub.selectedExtraUsersPackId,
+          selectedMultiSiteOptionId: sub.selectedMultiSiteOptionId,
+          selectedModularAddonIds: sub.selectedModularAddonIds,
+          customToken: generatedToken,
+          transferChannel: 'in_app_realtime',
+          issuedByEmail: activeAccount.email,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.activationToken) {
+          generatedToken = String(data.activationToken);
+        }
+      }
+    } catch {
+      // fallback to local deterministic token
+    }
+
+    registerSingleUseEnterpriseToken({
+      token: generatedToken,
+      targetTenantId: sub.tenantId,
+      targetCompanyName: sub.companyName,
+      targetIsu: sub.isu,
+      planId: sub.planId,
+      planName: sub.planName,
+      billingCycle: sub.billingCycle,
+      amountFCFA: sub.amountFCFA,
+      transferredToClient: true,
+      transferChannel: 'in_app_realtime',
+    });
+    recordTokenTransferToClient(generatedToken, 'in_app_realtime');
+
+    const tokenSentSub: SaaSSubscriptionPaymentSubmissionRecord = {
+      ...sub,
+      status: 'token_sent',
+      issuedToken: generatedToken,
+      tokenSentAt: nowIso,
+      approvedByEmail: activeAccount.email,
+      approvedByRole: activeAccount.role,
+    };
+    saveSaaSSubscriptionPaymentSubmission(tokenSentSub);
+    setClientPaymentSubmissions((prev) =>
+      prev.map((s) => (s.id === sub.id ? tokenSentSub : s))
+    );
+
+    const baseTrial = getOrInitializeProviderTrialRecord(
+      sub.tenantId,
+      sub.companyName || 'Entreprise',
+      'moral'
+    );
+    const updatedTrial: ProviderTrialRecord = {
+      ...baseTrial,
+      pendingActivationToken: generatedToken,
+      pendingPlanId: sub.planId,
+      pendingPlanName: sub.planName,
+      pendingBillingCycle: sub.billingCycle,
+      pendingAmountFCFA: sub.amountFCFA,
+      selectedStorageCapacityGb: sub.selectedStorageCapacityGb,
+      selectedExtraUsersPackId: sub.selectedExtraUsersPackId,
+      selectedMultiSiteOptionId: sub.selectedMultiSiteOptionId,
+      selectedModularAddonIds: sub.selectedModularAddonIds,
+      tokenGeneratedAt: nowIso,
+      tokenTransmittedToEnterprise: true,
+      pendingPaymentSubmission: tokenSentSub,
+    };
+    syncActivatedSubscriptionToClientStorage(updatedTrial);
+
+    broadcastSubscriptionSyncEvent({
+      type: 'TOKEN_TRANSFERRED',
+      tenantId: sub.tenantId,
+      companyName: sub.companyName,
+      token: generatedToken,
+      planName: sub.planName,
+      status: updatedTrial.subscriptionStatus,
+    });
+    setSubscriptionRefreshTick((t) => t + 1);
+    onTriggerToast(
+      `Token à usage unique "${generatedToken}" généré et envoyé In-App exclusivement à « ${sub.companyName} » pour activer « ${sub.planName} ».`
+    );
+  };
 
   const handleManualSyncServerMemories = async () => {
     setIsSyncingServerMemories(true);
@@ -224,16 +782,22 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
     const nowMs = Date.now();
     const combinedRegistry: Record<string, EnterpriseDetails> = {};
     const storedIdentities = getStoredDigitalIdentitiesMemory();
+    const cachedServerOverview = getCachedServerOnlineOverview();
 
     // Collect synthetic account names ("ENTREPRISE <FULLNAME>") to reject unconfigured account placeholders
     const syntheticAccountNames = new Set<string>();
-    for (const acc of allAccounts) {
-      if (acc.fullName) {
+    for (const acc of [...allAccounts, ...(cachedServerOverview?.accounts || [])]) {
+      if (acc?.fullName) {
         syntheticAccountNames.add(normalizeEnterpriseNameKey(`ENTREPRISE ${acc.fullName}`));
       }
     }
 
-    for (const [tId, ent] of Object.entries(enterpriseRegistry)) {
+    const mergedRawRegistry = {
+      ...(cachedServerOverview?.enterpriseRegistry || {}),
+      ...enterpriseRegistry,
+    };
+
+    for (const [tId, ent] of Object.entries(mergedRawRegistry)) {
       if (
         tId &&
         tId !== 'default_tenant' &&
@@ -243,7 +807,7 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
         isRealCreatedEnterpriseName(ent.companyName, tId) &&
         !syntheticAccountNames.has(normalizeEnterpriseNameKey(ent.companyName))
       ) {
-        combinedRegistry[tId] = ent;
+        combinedRegistry[tId] = ent as EnterpriseDetails;
       }
     }
 
@@ -739,35 +1303,43 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
     if (!opFullName.trim() || !opPhone.trim() || !opEmail.trim()) return;
 
     const country = WORLD_COUNTRIES.find((c) => c.code === opCountryCode) || WORLD_COUNTRIES[0];
+    const isConsultantOp = opRoleType === 'consultant_operation';
     const prefix = opRoleType === 'teleconseiller' ? 'TLC' : 'COP';
     const generatedPwd = generateDefaultPassword(prefix);
+    const existingCopuns = allAccounts
+      .map((a) => a.copunCode)
+      .filter((c): c is string => Boolean(c));
+    const generatedCopun = isConsultantOp
+      ? generateUniqueCopunCode(existingCopuns)
+      : undefined;
 
-    const newOp: LocalAccountRecord = {
+    let newOp: LocalAccountRecord = {
       id: `${prefix.toLowerCase()}_${Date.now()}`,
-      tenantId: 'system_saas_server',
+      tenantId: isConsultantOp ? 'system_copun_portal' : 'system_saas_server',
       fullName: opFullName.trim().toUpperCase(),
       phoneDialCode: country.dialCode,
       phoneNumber: `${country.dialCode} ${opPhone.trim()}`,
       email: opEmail.trim().toLowerCase(),
       role: opRoleType,
-      functionTitle:
-        opRoleType === 'teleconseiller'
-          ? 'Téléconseiller Serveur SaaS'
-          : 'Consultant Opération Serveur SaaS',
-      department:
-        opRoleType === 'teleconseiller'
-          ? 'Cellule Téléconseil & Assistance Abonnés'
-          : 'Ingénierie des Opérations & Monitoring Serveur',
+      functionTitle: isConsultantOp
+        ? 'Consultant Opération (Portail COPUN)'
+        : 'Téléconseiller Serveur SaaS',
+      department: isConsultantOp
+        ? 'Réseau Partenaires & Opérations COPUN'
+        : 'Cellule Téléconseil & Assistance Abonnés',
       defaultPassword: generatedPwd,
       currentPassword: generatedPwd,
       mustChangePassword: true,
       isActivated: true,
       companySetupCompleted: true,
       accountStatus: 'active',
-      saasPermissions:
-        opSelectedPermissions.length > 0
+      // Règle stricte : le Consultant Opération n'a aucun droit d'accès aux serveurs ni à l'application
+      saasPermissions: isConsultantOp
+        ? []
+        : opSelectedPermissions.length > 0
           ? opSelectedPermissions
           : ['assistance_abonnements'],
+      ...(generatedCopun ? { copunCode: generatedCopun } : {}),
       createdByRole: activeAccount.role,
       createdByAccountId: activeAccount.id,
       createdAt: new Date().toISOString(),
@@ -775,11 +1347,17 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
     };
 
     try {
-      await fetch('/api/saas/auth/register', {
+      const regRes = await fetch('/api/saas/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ account: newOp }),
       });
+      if (regRes.ok) {
+        const regData = await regRes.json();
+        if (regData?.account?.copunCode) {
+          newOp = { ...newOp, copunCode: regData.account.copunCode };
+        }
+      }
     } catch {
       // synced locally
     }
@@ -789,15 +1367,21 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
     setOpFullName('');
     setOpPhone('');
     setOpEmail('');
+    setSubscriptionRefreshTick((t) => t + 1);
     onTriggerToast(
-      `Compte ${newOp.functionTitle} créé avec succès pour ${newOp.fullName}.`
+      isConsultantOp && newOp.copunCode
+        ? `Fiche Consultant Opération créée pour ${newOp.fullName} — COPUN généré automatiquement : ${newOp.copunCode}.`
+        : `Compte ${newOp.functionTitle} créé avec succès pour ${newOp.fullName}.`
     );
   };
 
   const operatorAccountsList = useMemo(
     () =>
       allAccounts.filter(
-        (a) => a.role === 'teleconseiller' || a.role === 'consultant_operation'
+        (a) =>
+          a.role === 'teleconseiller' ||
+          a.role === 'consultant_operation' ||
+          a.role === 'super_consultant_operation'
       ),
     [allAccounts]
   );
@@ -1259,18 +1843,43 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
             </>
           )}
           {(isAdGenSys || isMoas) && (
-            <button
-              type="button"
-              onClick={() => setActiveSection('operator_management')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
-                activeSection === 'operator_management'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-300 hover:text-white hover:bg-slate-700/60'
-              }`}
-            >
-              <Sliders className="w-3.5 h-3.5" />
-              <span>Téléconseillers &amp; Consultants ({operatorAccountsList.length})</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveSection('operator_management')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
+                  activeSection === 'operator_management'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-700/60'
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>Téléconseillers &amp; Consultants ({operatorAccountsList.length})</span>
+              </button>
+              <button
+                type="button"
+                data-testid="gov-nav-consultants-copun"
+                onClick={() => setActiveSection('consultants_copun')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer flex items-center gap-1.5 ${
+                  activeSection === 'consultants_copun'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-indigo-200 hover:text-white hover:bg-indigo-900/50 border border-indigo-500/40'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>
+                  Consultants &amp; Super Consultants · COPUN (
+                  {
+                    operatorAccountsList.filter(
+                      (a) =>
+                        a.role === 'consultant_operation' ||
+                        a.role === 'super_consultant_operation'
+                    ).length
+                  }
+                  )
+                </span>
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -1439,9 +2048,27 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                 </div>
               </div>
               <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50">
-                <div className="text-[11px] font-medium text-slate-500">En Ligne &amp; Hors-Ligne Contrôlées</div>
-                <div className="mt-1 text-xl font-extrabold font-mono text-emerald-600 dark:text-emerald-400">
-                  {enterprisesList.filter((e) => e.subscriptionStatus !== 'suspended_by_adgensys').length}
+                <div className="text-[11px] font-medium text-slate-500">Entreprises En Ligne (Temps Réel)</div>
+                <div className="mt-1 text-xl font-extrabold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                  {(() => {
+                    const liveOnline = enterprisesList.filter((e) => {
+                      const diag = getEnterpriseNetworkStateAndConnectedUsers({
+                        tenantId: e.tenantId,
+                        companyName: e.companyName,
+                        isu: e.isu,
+                      });
+                      return (
+                        diag.connectedUsers.length > 0 ||
+                        diag.networkStatus === 'online' ||
+                        diag.networkStatus === 'poor_network'
+                      );
+                    }).length;
+                    const cachedOverview = getCachedServerOnlineOverview();
+                    return Math.max(liveOnline, cachedOverview?.onlineEnterprisesCount || 0);
+                  })()}
+                  <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                    {' '}/ {enterprisesList.filter((e) => e.subscriptionStatus !== 'suspended_by_adgensys').length} actives
+                  </span>
                 </div>
               </div>
               <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50">
@@ -1668,7 +2295,18 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                                   tenantId={ent.tenantId}
                                   companyName={ent.companyName}
                                   isu={ent.isu}
-                                  isOnline={!isOfflineControlled}
+                                  isOnline={(() => {
+                                    const liveDiag = getEnterpriseNetworkStateAndConnectedUsers({
+                                      tenantId: ent.tenantId,
+                                      companyName: ent.companyName,
+                                      isu: ent.isu,
+                                    });
+                                    return (
+                                      liveDiag.connectedUsers.length > 0 ||
+                                      liveDiag.networkStatus === 'online' ||
+                                      liveDiag.networkStatus === 'poor_network'
+                                    );
+                                  })()}
                                   legalEntityType={
                                     ent.providerEntityType === 'personne_physique'
                                       ? 'physical'
@@ -2313,9 +2951,9 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                                       onSimulateEnterpriseInactivity(ent.tenantId, 95)
                                     }
                                     className="px-2 py-1 rounded border border-amber-300 dark:border-amber-700 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-50 cursor-pointer"
-                                    title="Simuler 95 jours d'inactivité pour tester l'épuration"
+                                    title="Marquer ce dossier à +95 jours d'ancienneté pour traitement réglementaire"
                                   >
-                                    Simuler Inactivité (95j)
+                                    Ancienneté +95j
                                   </button>
                                 )}
                                 <button
@@ -2810,47 +3448,59 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                   />
                 </div>
 
-                {/* Granular Access Rights Selection */}
-                <div className="space-y-1.5 pt-1">
-                  <label className="block font-bold text-slate-800 dark:text-slate-200">
-                    Définition des droits d&apos;accès Serveur SaaS ({opSelectedPermissions.length}) :
-                  </label>
-                  <div className="space-y-1.5 max-h-48 overflow-y-auto p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-                    {SAAS_OPERATOR_PERMISSIONS.map((perm) => {
-                      const checked = opSelectedPermissions.includes(perm.id);
-                      return (
-                        <label
-                          key={perm.id}
-                          className="flex items-start gap-2 p-1.5 rounded hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setOpSelectedPermissions((prev) => [...prev, perm.id]);
-                              } else {
-                                setOpSelectedPermissions((prev) =>
-                                  prev.filter((id) => id !== perm.id)
-                                );
-                              }
-                            }}
-                            className="mt-0.5 rounded border-slate-300 text-emerald-600"
-                          />
-                          <div>
-                            <div className="font-semibold text-slate-800 dark:text-slate-200">
-                              {perm.label}
+                {/* Granular Access Rights Selection (Téléconseiller only; Consultant Opération has ZERO server/app rights) */}
+                {opRoleType === 'teleconseiller' ? (
+                  <div className="space-y-1.5 pt-1">
+                    <label className="block font-bold text-slate-800 dark:text-slate-200">
+                      Définition des droits d&apos;accès Serveur SaaS ({opSelectedPermissions.length}) :
+                    </label>
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+                      {SAAS_OPERATOR_PERMISSIONS.map((perm) => {
+                        const checked = opSelectedPermissions.includes(perm.id);
+                        return (
+                          <label
+                            key={perm.id}
+                            className="flex items-start gap-2 p-1.5 rounded hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setOpSelectedPermissions((prev) => [...prev, perm.id]);
+                                } else {
+                                  setOpSelectedPermissions((prev) =>
+                                    prev.filter((id) => id !== perm.id)
+                                  );
+                                }
+                              }}
+                              className="mt-0.5 rounded border-slate-300 text-emerald-600"
+                            />
+                            <div>
+                              <div className="font-semibold text-slate-800 dark:text-slate-200">
+                                {perm.label}
+                              </div>
+                              <div className="text-[10px] text-slate-500">{perm.description}</div>
                             </div>
-                            <div className="text-[10px] text-slate-500">{perm.description}</div>
-                          </div>
-                        </label>
-                      );
-                    })}
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="p-3 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 text-[11px] text-indigo-950 dark:text-indigo-200 space-y-1">
+                    <div className="font-bold">
+                      Code Opération Unique (COPUN) généré automatiquement
+                    </div>
+                    <p>
+                      Un COPUN unique sera automatiquement généré à la création de cette fiche. Conformément aux règles de sécurité, le <strong>Consultant Opération n&apos;a aucun droit d&apos;accès aux serveurs ni à l&apos;application ERP</strong> ; il accède exclusivement à son Portail COPUN.
+                    </p>
+                  </div>
+                )}
 
                 <button
                   type="submit"
+                  data-testid="create-operator-submit-btn"
                   className="w-full py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <UserPlus className="w-4 h-4" />
@@ -2858,34 +3508,65 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                     Créer le compte{' '}
                     {opRoleType === 'teleconseiller'
                       ? 'Téléconseiller'
-                      : 'Consultant Opération'}
+                      : 'Consultant Opération (COPUN auto)'}
                   </span>
                 </button>
               </form>
 
               {lastCreatedOperator && (
-                <div className="p-3.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-900 space-y-1.5">
-                  <div className="font-bold text-emerald-800 dark:text-emerald-300 flex items-center justify-between">
+                <div
+                  data-testid="last-created-operator-card"
+                  className="p-3.5 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-900 space-y-1.5"
+                >
+                  <div className="font-bold text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2 flex-wrap">
                     <span>
                       {lastCreatedOperator.functionTitle} : {lastCreatedOperator.fullName}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(lastCreatedOperator.defaultPassword);
-                        onTriggerToast('Mot de passe opérateur copié.');
-                      }}
-                      className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono flex items-center gap-1 cursor-pointer"
-                    >
-                      <Copy className="w-3 h-3" />
-                      <span>Copier MDP</span>
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {lastCreatedOperator.copunCode && (
+                        <button
+                          type="button"
+                          data-testid="copy-new-consultant-copun-btn"
+                          onClick={() => {
+                            navigator.clipboard.writeText(lastCreatedOperator.copunCode || '');
+                            onTriggerToast(`COPUN ${lastCreatedOperator.copunCode} copié.`);
+                          }}
+                          className="px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-200 text-[10px] font-mono font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>COPUN : {lastCreatedOperator.copunCode}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(lastCreatedOperator.defaultPassword);
+                          onTriggerToast('Mot de passe opérateur copié.');
+                        }}
+                        className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono flex items-center gap-1 cursor-pointer"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>Copier MDP</span>
+                      </button>
+                    </div>
                   </div>
                   <div className="font-mono text-[11px]">
                     Email : <strong>{lastCreatedOperator.email}</strong> · MDP :{' '}
                     <strong className="text-emerald-600">
                       {lastCreatedOperator.defaultPassword}
                     </strong>
+                    {lastCreatedOperator.copunCode && (
+                      <>
+                        {' '}
+                        · COPUN :{' '}
+                        <strong
+                          data-testid="last-created-consultant-copun"
+                          className="text-indigo-600 dark:text-indigo-400"
+                        >
+                          {lastCreatedOperator.copunCode}
+                        </strong>
+                      </>
+                    )}
                   </div>
                 </div>
               )}
@@ -2947,23 +3628,47 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                             </div>
                             <div className="text-[11px] text-slate-500 font-mono mt-0.5">
                               {opAcc.email} · {opAcc.phoneNumber} · MDP init : {opAcc.defaultPassword}
+                              {(opAcc.role === 'consultant_operation' ||
+                                opAcc.role === 'super_consultant_operation') &&
+                                opAcc.copunCode && (
+                                  <>
+                                    {' '}
+                                    ·{' '}
+                                    <strong className="text-indigo-700 dark:text-indigo-400">
+                                      COPUN : {opAcc.copunCode}
+                                    </strong>
+                                  </>
+                                )}
                             </div>
                           </div>
 
                           <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setEditingPermissionsAccountId(
-                                  isEditingPerms ? null : opAcc.id
-                                )
-                              }
-                              className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
-                            >
-                              {isEditingPerms
-                                ? 'Fermer Droits'
-                                : `Droits (${currentPerms.length})`}
-                            </button>
+                            {opAcc.role === 'consultant_operation' ||
+                            opAcc.role === 'super_consultant_operation' ? (
+                              <button
+                                type="button"
+                                onClick={() => setActiveSection('consultants_copun')}
+                                className="px-2.5 py-1 rounded border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                              >
+                                {opAcc.role === 'super_consultant_operation'
+                                  ? 'Voir Équipe & Super Consultant'
+                                  : 'Voir Dossier COPUN & Paies'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingPermissionsAccountId(
+                                    isEditingPerms ? null : opAcc.id
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                              >
+                                {isEditingPerms
+                                  ? 'Fermer Droits'
+                                  : `Droits (${currentPerms.length})`}
+                              </button>
+                            )}
 
                             {isBlocked ? (
                               <button
@@ -3051,6 +3756,19 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
         )}
 
         {/* ===================================================================
+            SECTION 4B (AdGenSys & MOAS): CONSULTANTS OPÉRATIONS, COPUN, COMMISSIONS & PAIEMENTS
+        =================================================================== */}
+        {(isAdGenSys || isMoas) && activeSection === 'consultants_copun' && (
+          <AdGenSysMoasCopunHub
+            activeAccount={activeAccount}
+            isAdGenSys={isAdGenSys}
+            isMoas={isMoas}
+            refreshSignal={subscriptionRefreshTick}
+            onTriggerToast={onTriggerToast}
+          />
+        )}
+
+        {/* ===================================================================
             SECTION 5 (Serveur SaaS Exclusif): SOUSCRIPTION & ACTIVATION DES ABONNEMENTS ENTREPRISES
         =================================================================== */}
         {activeSection === 'saas_subscriptions' && (
@@ -3065,7 +3783,7 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                     Exclusivité Serveur SaaS — Souscription &amp; Activation des Abonnements Entreprises
                   </h3>
                   <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                    Conformément aux règles de sécurité : <strong>le Super-Admin et l&apos;ensemble des comptes utilisateurs qu&apos;il a créés n&apos;ont aucun accès à la souscription d&apos;un abonnement</strong>. Seuls les opérateurs ayant accès au Serveur SaaS et à ses services (AdGenSys, MOAS, Téléconseiller, Consultant Opération) peuvent souscrire ou modifier l&apos;abonnement d&apos;une entreprise abonnée.
+                    Conformément aux règles de sécurité : <strong>le Super-Admin et l&apos;ensemble des comptes utilisateurs qu&apos;il a créés n&apos;ont aucun accès à la souscription d&apos;un abonnement</strong>. Seuls les opérateurs ayant accès au Serveur SaaS et à ses services (AdGenSys, MOAS, Téléconseiller) peuvent souscrire ou modifier l&apos;abonnement d&apos;une entreprise abonnée. Le Consultant Opération n&apos;a aucun accès aux serveurs ni à l&apos;application.
                   </p>
                 </div>
               </div>
@@ -3079,6 +3797,636 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                   className="w-full pl-8 pr-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
                 />
               </div>
+            </div>
+
+            {/* PANNEAU EXCLUSIF ADGENSYS : CONFIGURATION DES NUMÉROS DE DESTINATION DES FONDS (ORANGE MONEY & MTN MOBILE MONEY) */}
+            <div className="rounded-2xl border-2 border-amber-500/80 bg-slate-950 text-white p-5 shadow-md space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2.5 py-0.5 rounded bg-amber-500 text-slate-950 font-mono font-extrabold text-[10px] uppercase">
+                      Prérogative Exclusive AdGenSys — Numéros de Destination des Fonds USSD
+                    </span>
+                    {destinationNumbersUpdatedAt && (
+                      <span className="font-mono text-[10px] text-slate-400">
+                        Dernière mise à jour : {new Date(destinationNumbersUpdatedAt).toLocaleString('fr-FR')}
+                      </span>
+                    )}
+                  </div>
+                  <h4 className="text-sm font-extrabold text-white mt-1">
+                    Configuration des Numéros de Destination des Fonds (ORANGE MONEY &amp; MTN MOBILE MONEY)
+                  </h4>
+                  <p className="text-[11px] text-slate-300">
+                    Lors du clic sur « Déclencher le paiement », la commande <code className="font-mono text-amber-300">#150*1*1*Numéro de destination des fonds*montant#</code> (ORANGE MONEY) ou <code className="font-mono text-amber-300">*126*1*1*Numéro de destination des fonds*montant#</code> (MTN MOBILE MONEY) est exécutée vers ces numéros. L&apos;AdGenSys peut modifier ces numéros à tout moment.
+                  </p>
+                </div>
+              </div>
+
+              <form
+                onSubmit={handleSaveAdGenSysDestinationNumbers}
+                className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end"
+              >
+                <div>
+                  <label className="block text-[11px] font-bold text-amber-300 mb-1">
+                    Numéro de Destination ORANGE MONEY (#150*1*1*...*montant#)
+                  </label>
+                  <input
+                    type="text"
+                    value={adGenSysOmDestination}
+                    disabled={!isAdGenSys}
+                    onChange={(e) => setAdGenSysOmDestination(e.target.value)}
+                    placeholder="+237695674932"
+                    className="w-full rounded-xl border border-amber-500/60 bg-slate-900 px-3 py-2 text-xs font-mono font-bold text-white disabled:opacity-60"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-yellow-300 mb-1">
+                    Numéro de Destination MTN MOBILE MONEY (*126*1*1*...*montant#)
+                  </label>
+                  <input
+                    type="text"
+                    value={adGenSysMtnDestination}
+                    disabled={!isAdGenSys}
+                    onChange={(e) => setAdGenSysMtnDestination(e.target.value)}
+                    placeholder="+237679243300"
+                    className="w-full rounded-xl border border-yellow-500/60 bg-slate-900 px-3 py-2 text-xs font-mono font-bold text-white disabled:opacity-60"
+                  />
+                </div>
+                <div>
+                  <button
+                    type="submit"
+                    disabled={!isAdGenSys}
+                    className="w-full py-2.5 px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs transition cursor-pointer shadow-sm"
+                  >
+                    Enregistrer les Numéros de Destination (AdGenSys)
+                  </button>
+                </div>
+              </form>
+            </div>
+
+            {/* ÉDITEUR COMPLET ADGENSYS : FORMULES D'ABONNEMENT & OPTIONS MODULAIRES SAAS */}
+            <AdGenSysSubscriptionCatalogEditor
+              isAdGenSys={isAdGenSys}
+              operatorName={activeAccount.fullName}
+              onCatalogUpdated={() => {
+                setEditableSubscriptionPlans(getSaaSSubscriptionPlans());
+                setSubscriptionRefreshTick((t) => t + 1);
+              }}
+              onTriggerToast={onTriggerToast}
+            />
+
+            {/* PANNEAU EXCLUSIF ADGENSYS : GESTIONNAIRE DES FORMULES D'ABONNEMENT & OPTIONS SAAS */}
+            <div className="hidden rounded-2xl border-2 border-indigo-500/80 bg-white dark:bg-slate-950 p-5 shadow-md space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2.5 py-0.5 rounded bg-indigo-600 text-white font-mono font-extrabold text-[10px] uppercase">
+                      Prérogative Exclusive AdGenSys — Catalogue des Formules &amp; Options SaaS
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 font-mono text-[10px] font-bold">
+                      {editableSubscriptionPlans.length} formule(s) configurée(s)
+                    </span>
+                  </div>
+                  <h4 className="text-sm font-extrabold text-slate-900 dark:text-white mt-1">
+                    Modification des Formules d&apos;Abonnement, des Options Existantes &amp; Ajout de Nouvelles Offres
+                  </h4>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Modifiez librement les intitulés, tarifs mensuels/annuels, quotas et options de chaque formule d&apos;abonnement existante, ou rajoutez de nouvelles formules et options sur le Serveur SaaS.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdGenSysPlanEditor((v) => !v)}
+                    className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-200 font-bold text-xs cursor-pointer"
+                  >
+                    {showAdGenSysPlanEditor ? 'Masquer l’Éditeur' : 'Ouvrir l’Éditeur des Formules'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isAdGenSys}
+                    onClick={handleSaveAllSubscriptionPlans}
+                    className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-extrabold text-xs cursor-pointer shadow-xs"
+                  >
+                    Enregistrer &amp; Publier les Modifications
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isAdGenSys}
+                    onClick={handleResetSubscriptionPlans}
+                    className="px-3 py-1.5 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-bold text-xs cursor-pointer hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                  >
+                    Restaurer par Défaut
+                  </button>
+                </div>
+              </div>
+
+              {showAdGenSysPlanEditor && (
+                <div className="space-y-4">
+                  {/* Grille d'édition des formules et options existantes */}
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                    {editableSubscriptionPlans.map((plan) => (
+                      <div
+                        key={plan.id}
+                        className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 flex flex-col justify-between gap-3"
+                      >
+                        <div className="space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] font-bold text-indigo-600 dark:text-indigo-400 uppercase">
+                              ID: {plan.id}
+                            </span>
+                            {editableSubscriptionPlans.length > 1 && (
+                              <button
+                                type="button"
+                                disabled={!isAdGenSys}
+                                onClick={() => handleDeleteSubscriptionPlan(plan.id)}
+                                className="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 text-[10px] font-bold cursor-pointer hover:bg-rose-200"
+                              >
+                                Supprimer formule
+                              </button>
+                            )}
+                          </div>
+
+                          <div>
+                            <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                              Nom de la Formule
+                            </label>
+                            <input
+                              type="text"
+                              value={plan.name}
+                              disabled={!isAdGenSys}
+                              onChange={(e) =>
+                                handleUpdatePlanField(plan.id, 'name', e.target.value)
+                              }
+                              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-extrabold text-slate-900 dark:text-white"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                                Badge
+                              </label>
+                              <input
+                                type="text"
+                                value={plan.badge}
+                                disabled={!isAdGenSys}
+                                onChange={(e) =>
+                                  handleUpdatePlanField(plan.id, 'badge', e.target.value)
+                                }
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-[11px] font-semibold text-slate-800 dark:text-slate-200"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                                Cible
+                              </label>
+                              <input
+                                type="text"
+                                value={plan.targetEntity}
+                                disabled={!isAdGenSys}
+                                onChange={(e) =>
+                                  handleUpdatePlanField(plan.id, 'targetEntity', e.target.value)
+                                }
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-[11px] text-slate-700 dark:text-slate-300"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                                Prix Mensuel (FCFA)
+                              </label>
+                              <input
+                                type="number"
+                                value={plan.monthlyPriceFCFA}
+                                disabled={!isAdGenSys}
+                                onChange={(e) =>
+                                  handleUpdatePlanField(
+                                    plan.id,
+                                    'monthlyPriceFCFA',
+                                    Number(e.target.value) || 0
+                                  )
+                                }
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-mono font-bold text-emerald-700 dark:text-emerald-400"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                                Prix Annuel (FCFA)
+                              </label>
+                              <input
+                                type="number"
+                                value={plan.annualPriceFCFA}
+                                disabled={!isAdGenSys}
+                                onChange={(e) =>
+                                  handleUpdatePlanField(
+                                    plan.id,
+                                    'annualPriceFCFA',
+                                    Number(e.target.value) || 0
+                                  )
+                                }
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-mono font-bold text-indigo-700 dark:text-indigo-400"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                                Quota Projets
+                              </label>
+                              <input
+                                type="text"
+                                value={plan.maxProjects}
+                                disabled={!isAdGenSys}
+                                onChange={(e) =>
+                                  handleUpdatePlanField(plan.id, 'maxProjects', e.target.value)
+                                }
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-[11px] font-semibold"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase text-slate-500 mb-0.5">
+                                Quota Utilisateurs
+                              </label>
+                              <input
+                                type="text"
+                                value={plan.maxUsers}
+                                disabled={!isAdGenSys}
+                                onChange={(e) =>
+                                  handleUpdatePlanField(plan.id, 'maxUsers', e.target.value)
+                                }
+                                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-[11px] font-semibold"
+                              />
+                            </div>
+                          </div>
+
+                          {/* Liste des options / fonctionnalités de la formule */}
+                          <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                            <label className="block text-[10px] font-extrabold uppercase text-indigo-700 dark:text-indigo-300">
+                              Options &amp; Fonctionnalités incluses ({plan.features.length})
+                            </label>
+                            <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                              {plan.features.map((feat, fIdx) => (
+                                <div key={`${plan.id}_feat_${fIdx}`} className="flex items-center gap-1">
+                                  <input
+                                    type="text"
+                                    value={feat}
+                                    disabled={!isAdGenSys}
+                                    onChange={(e) =>
+                                      handleUpdatePlanFeatureText(plan.id, fIdx, e.target.value)
+                                    }
+                                    className="flex-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-[11px] text-slate-800 dark:text-slate-200"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={!isAdGenSys}
+                                    onClick={() => handleRemovePlanFeature(plan.id, fIdx)}
+                                    title="Supprimer cette option"
+                                    className="p-1 rounded text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950 cursor-pointer shrink-0"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+
+                            {/* Rajouter une option à cette formule */}
+                            <div className="flex items-center gap-1 pt-1">
+                              <input
+                                type="text"
+                                value={newOptionInputs[plan.id] || ''}
+                                disabled={!isAdGenSys}
+                                onChange={(e) =>
+                                  setNewOptionInputs((prev) => ({
+                                    ...prev,
+                                    [plan.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Rajouter une nouvelle option..."
+                                className="flex-1 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-950 px-2 py-1 text-[11px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={!isAdGenSys}
+                                onClick={() => handleAddPlanFeature(plan.id)}
+                                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-extrabold cursor-pointer shrink-0"
+                              >
+                                + Option
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Formulaire pour rajouter une nouvelle formule d'abonnement complète */}
+                  <form
+                    onSubmit={handleAddNewSubscriptionPlan}
+                    className="p-4 rounded-xl border border-dashed border-indigo-400 dark:border-indigo-700 bg-indigo-50/30 dark:bg-indigo-950/20 space-y-3"
+                  >
+                    <div className="text-xs font-extrabold text-indigo-900 dark:text-indigo-200">
+                      + Rajouter une Nouvelle Formule d&apos;Abonnement au Catalogue SaaS
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+                      <input
+                        type="text"
+                        value={newPlanName}
+                        disabled={!isAdGenSys}
+                        onChange={(e) => setNewPlanName(e.target.value)}
+                        placeholder="Nom de la nouvelle formule..."
+                        className="lg:col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-semibold"
+                      />
+                      <input
+                        type="text"
+                        value={newPlanBadge}
+                        disabled={!isAdGenSys}
+                        onChange={(e) => setNewPlanBadge(e.target.value)}
+                        placeholder="Badge (ex: Sur-Mesure)"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5"
+                      />
+                      <input
+                        type="number"
+                        value={newPlanMonthlyPrice}
+                        disabled={!isAdGenSys}
+                        onChange={(e) => setNewPlanMonthlyPrice(Number(e.target.value) || 0)}
+                        placeholder="Mensuel FCFA"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono"
+                      />
+                      <input
+                        type="number"
+                        value={newPlanAnnualPrice}
+                        disabled={!isAdGenSys}
+                        onChange={(e) => setNewPlanAnnualPrice(Number(e.target.value) || 0)}
+                        placeholder="Annuel FCFA"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 font-mono"
+                      />
+                      <input
+                        type="text"
+                        value={newPlanMaxUsers}
+                        disabled={!isAdGenSys}
+                        onChange={(e) => setNewPlanMaxUsers(e.target.value)}
+                        placeholder="Max utilisateurs"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs items-center">
+                      <input
+                        type="text"
+                        value={newPlanMaxProjects}
+                        disabled={!isAdGenSys}
+                        onChange={(e) => setNewPlanMaxProjects(e.target.value)}
+                        placeholder="Quota de projets (ex: Projets illimités)"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5"
+                      />
+                      <input
+                        type="text"
+                        value={newPlanTargetEntity}
+                        disabled={!isAdGenSys}
+                        onChange={(e) => setNewPlanTargetEntity(e.target.value)}
+                        placeholder="Entité cible..."
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5"
+                      />
+                      <input
+                        type="text"
+                        value={newPlanInitialFeatures}
+                        disabled={!isAdGenSys}
+                        onChange={(e) => setNewPlanInitialFeatures(e.target.value)}
+                        placeholder="Options séparées par | (ex: Option 1 | Option 2)"
+                        className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!isAdGenSys}
+                        className="py-2 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-extrabold text-xs cursor-pointer shadow-xs"
+                      >
+                        + Ajouter cette Formule
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
+            </div>
+
+            {/* GUICHET SERVEUR SAAS IN-APP : MESSAGES CLIENTS & JUSTIFICATIFS IMAGE DE PAIEMENT D'ABONNEMENT */}
+            <div className="rounded-2xl border-2 border-indigo-500/80 bg-white dark:bg-slate-950 p-5 shadow-md space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-2.5 py-0.5 rounded bg-indigo-600 text-white font-mono font-extrabold text-[10px] uppercase">
+                      Guichet Serveur SaaS In-App — Justificatifs de Paiement Reçus
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-mono font-bold text-[10px]">
+                      {
+                        clientPaymentSubmissions.filter(
+                          (s) => s.status === 'pending_verification'
+                        ).length
+                      }{' '}
+                      en attente · {clientPaymentSubmissions.length} dossier(s) reçu(s)
+                    </span>
+                  </div>
+                  <h4 className="text-sm font-extrabold text-slate-900 dark:text-white mt-1">
+                    Activation Directe depuis le Serveur ou Envoi d&apos;un Token à Usage Unique (Exclusif Entreprise)
+                  </h4>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Contrôlez la formule, les options sélectionnées et l&apos;image du document attestant le paiement envoyée In-App par l&apos;entreprise, puis activez l&apos;abonnement directement ou envoyez-lui un Token à usage unique qui ne fonctionnera que pour elle.
+                  </p>
+                </div>
+              </div>
+
+              {clientPaymentSubmissions.length === 0 ? (
+                <div className="p-5 rounded-xl border border-dashed border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500">
+                  Aucun message In-App de paiement reçu pour le moment. Dès qu&apos;un client téléverse l&apos;image de son justificatif de paiement et clique sur « Déclencher le paiement », son dossier apparaît ici en temps réel.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {clientPaymentSubmissions.map((sub) => {
+                    const isPending = sub.status === 'pending_verification';
+                    const isTokenSent = sub.status === 'token_sent';
+                    const isExpanded = expandedSubmissionId === sub.id;
+                    const hasImageProof = Boolean(
+                      sub.operatorConfirmationFileDataUrl &&
+                        sub.operatorConfirmationFileDataUrl.startsWith('data:image/')
+                    );
+                    return (
+                      <div
+                        key={sub.id}
+                        className={`p-4 rounded-xl border-2 transition space-y-3 ${
+                          isPending
+                            ? 'border-amber-400 bg-amber-50/40 dark:bg-amber-950/20'
+                            : isTokenSent
+                            ? 'border-indigo-400 bg-indigo-50/40 dark:bg-indigo-950/20'
+                            : 'border-emerald-500/60 bg-emerald-50/30 dark:bg-emerald-950/20'
+                        }`}
+                      >
+                        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
+                          <div className="space-y-1.5 flex-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`px-2 py-0.5 rounded font-mono font-extrabold text-[10px] uppercase ${
+                                  isPending
+                                    ? 'bg-amber-600 text-white'
+                                    : isTokenSent
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'bg-emerald-600 text-white'
+                                }`}
+                              >
+                                {isPending
+                                  ? 'MESSAGE IN-APP REÇU — EN ATTENTE'
+                                  : isTokenSent
+                                  ? `TOKEN ENVOYÉ (${sub.issuedToken || 'UNIQUE'})`
+                                  : `ACTIVÉ PAR ${sub.approvedByEmail || 'SERVEUR SAAS'}`}
+                              </span>
+                              <span className="font-extrabold text-sm text-slate-900 dark:text-white uppercase">
+                                {sub.companyName}
+                              </span>
+                              <span className="font-mono text-[11px] text-indigo-700 dark:text-indigo-300 font-bold">
+                                Réf. : {sub.operatorTransactionRef}
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-500">
+                                · {new Date(sub.submittedAt).toLocaleString('fr-FR')}
+                              </span>
+                            </div>
+
+                            <div className="text-xs text-slate-700 dark:text-slate-200 flex flex-wrap items-center gap-x-3 gap-y-1">
+                              <span>
+                                <strong>Formule souscrite :</strong> {sub.planName} (
+                                {sub.billingCycle === 'annual' ? 'Annuel' : 'Mensuel'})
+                              </span>
+                              <span>•</span>
+                              <span>
+                                <strong>Montant facture :</strong>{' '}
+                                <strong className="font-mono text-emerald-700 dark:text-emerald-400">
+                                  {sub.amountFCFA.toLocaleString('fr-FR')} FCFA
+                                </strong>
+                              </span>
+                            </div>
+
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                              <strong>Options choisies :</strong> Stockage{' '}
+                              <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                                {sub.selectedStorageLabel}
+                              </span>{' '}
+                              · Utilisateurs : <strong>{sub.selectedExtraUsersLabel}</strong> · Sites :{' '}
+                              <strong>{sub.selectedMultiSiteLabel}</strong>
+                              {sub.selectedModularAddonLabels?.length > 0
+                                ? ` · Modules : ${sub.selectedModularAddonLabels.join(', ')}`
+                                : ''}
+                            </div>
+
+                            <div className="text-[11px] text-emerald-800 dark:text-emerald-300 font-mono flex flex-wrap items-center gap-2">
+                              <span>
+                                Document justificatif joint : <strong>{sub.operatorConfirmationFileName}</strong> (
+                                {Math.max(1, Math.round((sub.operatorConfirmationFileSize || 512) / 1024))} Ko)
+                              </span>
+                              {sub.issuedToken && (
+                                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-indigo-600 text-white font-bold">
+                                  Token exclusif : {sub.issuedToken}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard?.writeText(sub.issuedToken || '');
+                                      onTriggerToast(`Token ${sub.issuedToken} copié.`);
+                                    }}
+                                    className="underline text-[10px] cursor-pointer"
+                                  >
+                                    Copier
+                                  </button>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedSubmissionId(isExpanded ? null : sub.id)
+                              }
+                              className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>
+                                {isExpanded ? 'Masquer Justificatif' : 'Inspecter Image & Détails'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleIssueSingleUseTokenFromSubmission(sub)}
+                              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                            >
+                              <KeyRound className="w-3.5 h-3.5" />
+                              <span>
+                                {sub.issuedToken
+                                  ? 'Renvoyer Token Unique Client'
+                                  : 'Envoyer Token à Usage Unique'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleApproveAndActivateClientPaymentSubmission(sub)
+                              }
+                              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
+                            >
+                              <CheckCircle2 className="w-4 h-4" />
+                              <span>
+                                {sub.status === 'approved_activated'
+                                  ? 'Ré-activer / Synchroniser'
+                                  : 'Activer Directement (Serveur)'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="rounded-xl bg-slate-950 text-emerald-300 p-4 border border-slate-800 text-[11px] space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2 text-slate-400 font-mono">
+                              <span>
+                                JUSTIFICATIF DE PAIEMENT IN-APP :{' '}
+                                <strong className="text-white">
+                                  {sub.operatorConfirmationFileName}
+                                </strong>
+                              </span>
+                              {sub.operatorConfirmationFileDataUrl && (
+                                <a
+                                  href={sub.operatorConfirmationFileDataUrl}
+                                  download={sub.operatorConfirmationFileName}
+                                  className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-sans font-bold text-[10px]"
+                                >
+                                  Télécharger le Document Original
+                                </a>
+                              )}
+                            </div>
+
+                            {hasImageProof && (
+                              <div className="rounded-xl border border-slate-800 bg-black/60 p-3 flex justify-center">
+                                <img
+                                  src={sub.operatorConfirmationFileDataUrl}
+                                  alt={`Justificatif de paiement de ${sub.companyName}`}
+                                  className="max-h-80 w-auto object-contain rounded-lg"
+                                />
+                              </div>
+                            )}
+
+                            {sub.operatorConfirmationMessageText && (
+                              <pre className="whitespace-pre-wrap leading-relaxed font-mono text-emerald-300 bg-slate-900/70 p-3 rounded-lg border border-slate-800">
+                                {sub.operatorConfirmationMessageText}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {enterprisesList.length === 0 ? (
@@ -3468,7 +4816,7 @@ export const AdGenSysAndMoasGovernanceSuite: React.FC<
                       )}
 
                       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                        {SAAS_SUBSCRIPTION_PLANS.map((plan) => {
+                        {editableSubscriptionPlans.map((plan) => {
                           const price =
                             cycle === 'annual' ? plan.annualPriceFCFA : plan.monthlyPriceFCFA;
                           const isCurrentPlan =

@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { requestBulkExportConfirmation } from './BulkExportConfirmationModal';
 import {
   Package,
   Warehouse,
@@ -46,6 +47,9 @@ import {
   HeartPulse,
   Stethoscope,
   Activity,
+  Copy,
+  KeyRound,
+  Check,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -67,6 +71,10 @@ import {
   DEFAULT_TRADE_SUBCATEGORIES,
   DEFAULT_PERSONNEL_CATEGORIES,
   DEFAULT_TRAVEL_SERVICE_CATEGORIES,
+  extractCompanyInitials,
+  generateDefaultPassword,
+  generateUniqueEmployeeMatricule as generateCompanyEmployeeMatricule,
+  normalizeEmployeeMatriculePrefix,
 } from '../utils/countries';
 import { LocalAccountRecord } from './AuthPortal';
 import {
@@ -95,6 +103,9 @@ import {
   ExportableStockMovement,
   ExportableStockMovementItemLine,
 } from '../utils/exporters';
+import { PersonnelPayrollLeaveModule } from './PersonnelPayrollLeaveModule';
+import { PayrollConsolidatedChargesExportBar } from './PayrollConsolidatedChargesExportBar';
+import { recordCatalogManualPriceChange } from './CatalogPurchasePriceVariationsPanel';
 
 export type ProjectExploitationType =
   | 'construction_btp'
@@ -452,11 +463,11 @@ export const INITIAL_SUPPLIERS: SupplierRecord[] = [];
 export const INITIAL_PURCHASE_ORDERS: PurchaseOrderRecord[] = [];
 export const INITIAL_ATTENDANCE_RECORDS: BiometricAttendanceRecord[] = [];
 
-export function generateUniqueEmployeeMatricule(existingCount: number): string {
-  const year = new Date().getFullYear();
-  const seq = String(existingCount + 1).padStart(4, '0');
-  const rand = Math.floor(10 + Math.random() * 89);
-  return `MEP-${year}-${seq}-${rand}`;
+export function generateUniqueEmployeeMatricule(
+  existingCount: number,
+  companyName?: string
+): string {
+  return generateCompanyEmployeeMatricule(existingCount, companyName);
 }
 
 interface ErpModulesProps {
@@ -487,6 +498,14 @@ interface ErpModulesProps {
   setPayslips: React.Dispatch<React.SetStateAction<PayslipRecord[]>>;
   collaboratorAccounts?: LocalAccountRecord[];
   onOpenCreateCollaboratorForEmployee?: (emp: EmployeeRecord) => void;
+  onProvisionEmployeePersonalAccount?: (
+    accountPayload: Partial<LocalAccountRecord> & {
+      fullName: string;
+      employeeMatricule: string;
+      employeeId: string;
+      defaultPassword: string;
+    }
+  ) => LocalAccountRecord | void;
   onTerminateEmployeeContract?: (
     empId: string,
     empMatricule: string,
@@ -535,6 +554,7 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
   setPayslips,
   collaboratorAccounts = [],
   onOpenCreateCollaboratorForEmployee,
+  onProvisionEmployeePersonalAccount,
   onTerminateEmployeeContract,
   defaultDialCode,
   isSuperAdmin = false,
@@ -984,6 +1004,17 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
   const [showEmployeeModal, setShowEmployeeModal] = useState(false);
   const [editingEmpId, setEditingEmpId] = useState<string | null>(null);
   const [empFormError, setEmpFormError] = useState('');
+  const [empAutoDefaultPassword, setEmpAutoDefaultPassword] = useState('');
+  const [provisionedEmployeeCredentialsModal, setProvisionedEmployeeCredentialsModal] = useState<{
+    fullName: string;
+    matricule: string;
+    email: string;
+    defaultPassword: string;
+    phone: string;
+    companyName: string;
+    position: string;
+  } | null>(null);
+  const [copiedEmpCreds, setCopiedEmpCreds] = useState(false);
   const [badgePreviewEmployee, setBadgePreviewEmployee] = useState<EmployeeRecord | null>(null);
   const [transferModalEmployee, setTransferModalEmployee] = useState<EmployeeRecord | null>(null);
   const [transferScope, setTransferScope] = useState<'project' | 'network_enterprise'>('project');
@@ -1090,6 +1121,7 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
   // =========================================================================
   // 4. PAIE (CDI NORMES PAYS vs CDD/TEMPORAIRE TAUX JOURNALIER / PAR TÂCHE)
   // =========================================================================
+  const [personnelSubTab, setPersonnelSubTab] = useState<'all' | 'payroll_leaves' | 'directory'>('all');
   const [payrollPeriod, setPayrollPeriod] = useState(() => new Date().toISOString().slice(0, 7));
   const [payrollPrefix3, setPayrollPrefix3] = useState('');
   const [payrollSearch, setPayrollSearch] = useState('');
@@ -1376,7 +1408,24 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
     };
 
     if (editingCatalogId) {
+      const previousItem = catalogItems.find((i) => i.id === editingCatalogId);
       setCatalogItems((prev) => prev.map((i) => (i.id === editingCatalogId ? newItem : i)));
+      if (
+        previousItem &&
+        newItem.purchasePrice > 0 &&
+        Math.abs((Number(previousItem.purchasePrice) || 0) - newItem.purchasePrice) > 0.01
+      ) {
+        recordCatalogManualPriceChange(activeTenantId || 'default', {
+          itemId: newItem.id,
+          sku: newItem.sku,
+          itemName: newItem.name,
+          previousPrice: Number(previousItem.purchasePrice) || 0,
+          newPrice: newItem.purchasePrice,
+          sourceLabel: 'Modification fiche catalogue',
+          operatorName: currentUserName || 'Gestionnaire ERP',
+          note: `${resolvedTrade} · ${resolvedSub}`,
+        });
+      }
       onRecordAuditTrace(
         'MAGASIN_STOCK',
         'MODIFICATION_ARTICLE',
@@ -1386,6 +1435,18 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
       onTriggerToast(`Référence "${newItem.name}" (${resolvedTrade} · ${resolvedSub}) mise à jour.`);
     } else {
       setCatalogItems((prev) => [newItem, ...prev]);
+      if (newItem.purchasePrice > 0) {
+        recordCatalogManualPriceChange(activeTenantId || 'default', {
+          itemId: newItem.id,
+          sku: newItem.sku,
+          itemName: newItem.name,
+          previousPrice: 0,
+          newPrice: newItem.purchasePrice,
+          sourceLabel: 'Création article catalogue',
+          operatorName: currentUserName || 'Gestionnaire ERP',
+          note: `${resolvedTrade} · ${resolvedSub}`,
+        });
+      }
       onRecordAuditTrace(
         'MAGASIN_STOCK',
         'CREATION_ARTICLE',
@@ -2695,8 +2756,12 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
   const openCreateEmployeeModal = () => {
     setEditingEmpId(null);
     setEmpFormError('');
-    const nextMat = generateUniqueEmployeeMatricule(employees.length);
+    const nextMat = generateUniqueEmployeeMatricule(employees.length, companyName);
     setEmpMatricule(nextMat);
+    const autoDefaultPwd = generateDefaultPassword(
+      extractCompanyInitials(companyName || 'MEP')
+    );
+    setEmpAutoDefaultPassword(autoDefaultPwd);
     setEmpFullName('');
     setEmpWorkerCategory('Technicien');
     setEmpPhone('');
@@ -2755,6 +2820,41 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
     ]);
     setShowEmployeeModal(true);
   };
+
+  useEffect(() => {
+    const onOpenEmp = (ev: Event) => {
+      openCreateEmployeeModal();
+      const customEv = ev as CustomEvent<{ projectId?: string }>;
+      if (customEv.detail?.projectId) {
+        setEmpAssignedProjectId(customEv.detail.projectId);
+      }
+    };
+    const onOpenCat = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ type?: 'product' | 'service' }>;
+      openCreateCatalogModal(customEv.detail?.type || 'product');
+    };
+    const onOpenWh = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ type?: 'IN' | 'OUT' | 'TRANSFER'; projectId?: string }>;
+      openWarehouseModal(customEv.detail?.type || 'IN');
+      if (customEv.detail?.projectId) {
+        setMovProjectId(customEv.detail.projectId);
+      }
+    };
+    const onOpenPay = () => {
+      setPayEmployeeId(employees[0]?.id || '');
+      setShowPayslipModal(true);
+    };
+    window.addEventListener('mep-open-create-employee-modal', onOpenEmp);
+    window.addEventListener('mep-open-create-catalog-modal', onOpenCat);
+    window.addEventListener('mep-open-create-warehouse-modal', onOpenWh);
+    window.addEventListener('mep-open-create-payslip-modal', onOpenPay);
+    return () => {
+      window.removeEventListener('mep-open-create-employee-modal', onOpenEmp);
+      window.removeEventListener('mep-open-create-catalog-modal', onOpenCat);
+      window.removeEventListener('mep-open-create-warehouse-modal', onOpenWh);
+      window.removeEventListener('mep-open-create-payslip-modal', onOpenPay);
+    };
+  }, [employees, projects]);
 
   const openEditEmployeeModal = (emp: EmployeeRecord) => {
     setEditingEmpId(emp.id);
@@ -3016,10 +3116,14 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
     const assignedProj = projects.find((p) => p.id === empAssignedProjectId);
     const assignedProjName = assignedProj?.name || 'Direction Générale / Pool Entreprise';
 
-    // Le matricule unique est strictement immuable après création
+    // Le matricule unique utilise les initiales de la raison sociale de l'entreprise
     const immutableMatricule = existingEmp
-      ? existingEmp.matricule
-      : empMatricule.trim().toUpperCase() || generateUniqueEmployeeMatricule(employees.length);
+      ? normalizeEmployeeMatriculePrefix(existingEmp.matricule, companyName)
+      : normalizeEmployeeMatriculePrefix(
+          empMatricule.trim().toUpperCase() ||
+            generateUniqueEmployeeMatricule(employees.length, companyName),
+          companyName
+        );
 
     // S'assurer que le visage et/ou l'empreinte digitale sont enregistrés sur la fiche d'embauche
     const finalFaceHash =
@@ -3115,6 +3219,114 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
 
     if (empFaceCameraActive) stopEmpEnrollmentFaceCamera();
 
+    const provisionPersonalAccountForEmployee = (empRec: EmployeeRecord) => {
+      if (empRec.status === 'terminated') return null;
+      const cleanMat = empRec.matricule.trim().toUpperCase();
+      const cleanOptionalEmail = (empRec.email || '').trim().toLowerCase();
+      const companyInitials = extractCompanyInitials(companyName || 'MEP');
+      const generatedDefaultPwd =
+        (empAutoDefaultPassword || '').trim() || generateDefaultPassword(companyInitials);
+      const effectiveInternalEmail =
+        cleanOptionalEmail && cleanOptionalEmail.includes('@')
+          ? cleanOptionalEmail
+          : `${cleanMat.replace(/[^A-Za-z0-9]/g, '').toLowerCase()}@personnel-entreprise.local`;
+
+      // Vérifier si un compte existe déjà dans l'annuaire local ou la passerelle personnel
+      let existingPersonal: any = collaboratorAccounts.find(
+        (a) =>
+          !a.contractTerminated &&
+          (a.employeeId === empRec.id ||
+            (a.employeeMatricule || '').trim().toUpperCase() === cleanMat)
+      );
+
+      if (!existingPersonal) {
+        try {
+          const rawPers = localStorage.getItem('mep_personal_employee_accounts_v1');
+          const parsedPers: any[] = rawPers ? JSON.parse(rawPers) : [];
+          if (Array.isArray(parsedPers)) {
+            existingPersonal = parsedPers.find(
+              (a) =>
+                a &&
+                !a.contractTerminated &&
+                (a.employeeId === empRec.id ||
+                  (a.employeeMatricule || '').trim().toUpperCase() === cleanMat)
+            );
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (existingPersonal && existingPersonal.accountPortalType === 'personnel_24_7') {
+        return null;
+      }
+
+      const personalAccountPayload = {
+        id: `pers_acc_${empRec.id}`,
+        tenantId: activeTenantId || 'default_tenant',
+        fullName: empRec.fullName,
+        phoneDialCode: defaultDialCode || '+225',
+        phoneNumber: empRec.phone || '0700000000',
+        email: effectiveInternalEmail,
+        companyName,
+        role: 'collaborator' as const,
+        accountPortalType: 'personnel_24_7' as const,
+        employeeId: empRec.id,
+        employeeMatricule: cleanMat,
+        functionTitle: empRec.position || 'Personnel Entreprise',
+        department: empRec.department || 'Ingénierie & Projets',
+        defaultPassword: generatedDefaultPwd,
+        currentPassword: generatedDefaultPwd,
+        mustChangePassword: true,
+        isActivated: true,
+        companySetupCompleted: true,
+        accountStatus: 'active' as const,
+        createdAt: new Date().toISOString(),
+      };
+
+      if (onProvisionEmployeePersonalAccount) {
+        onProvisionEmployeePersonalAccount(personalAccountPayload);
+      } else {
+        try {
+          const rawPers = localStorage.getItem('mep_personal_employee_accounts_v1');
+          const list: any[] = rawPers ? JSON.parse(rawPers) : [];
+          const normalizedList = Array.isArray(list) ? [...list] : [];
+          normalizedList.unshift(personalAccountPayload);
+          localStorage.setItem(
+            'mep_personal_employee_accounts_v1',
+            JSON.stringify(normalizedList)
+          );
+        } catch {
+          // ignore
+        }
+        fetch('/api/saas/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: personalAccountPayload }),
+        }).catch(() => {});
+      }
+
+      return {
+        fullName: empRec.fullName,
+        matricule: cleanMat,
+        email: cleanOptionalEmail,
+        defaultPassword: generatedDefaultPwd,
+        phone: empRec.phone,
+        companyName,
+        position: empRec.position,
+      };
+    };
+
+    let newlyProvisionedCreds: {
+      fullName: string;
+      matricule: string;
+      email: string;
+      defaultPassword: string;
+      phone: string;
+      companyName: string;
+      position: string;
+    } | null = null;
+
     if (editingEmpId) {
       setEmployees((prev) => prev.map((item) => (item.id === editingEmpId ? record : item)));
       if (empStatus === 'terminated' && existingEmp?.status !== 'terminated') {
@@ -3124,6 +3336,8 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
           record.terminationDate || new Date().toISOString().slice(0, 10),
           record.terminationReason || 'Cessation de contrat'
         );
+      } else {
+        newlyProvisionedCreds = provisionPersonalAccountForEmployee(record);
       }
       onRecordAuditTrace(
         'RH_EMPLOYE',
@@ -3134,17 +3348,22 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
       onTriggerToast(`Fiche d'embauche et empreintes biométriques de ${record.fullName} (${record.matricule}) mises à jour.`);
     } else {
       setEmployees((prev) => [record, ...prev]);
+      newlyProvisionedCreds = provisionPersonalAccountForEmployee(record);
       onRecordAuditTrace(
         'RH_EMPLOYE',
         'EMBAUCHE_ET_ENRÔLEMENT_BIOMÉTRIQUE',
         record.matricule,
-        `Nouvel employé embauché avec enrôlement biométrique (${enrolledMethods.join(' + ')}) : ${record.fullName} (${record.matricule})`
+        `Nouvel employé embauché avec compte personnel automatique (${record.matricule}${record.email ? ` / ${record.email}` : ''}) et enrôlement biométrique (${enrolledMethods.join(' + ')}) : ${record.fullName}`
       );
       onTriggerToast(
-        `Personnel ${record.fullName} (${record.matricule}) embauché avec données biométriques (Visage/Empreinte) activées pour l'émargement automatique.`
+        `Personnel ${record.fullName} (${record.matricule}) embauché : Compte Personnel 24h/7j créé automatiquement (à modifier à la 1ère connexion).`
       );
     }
     setShowEmployeeModal(false);
+    if (newlyProvisionedCreds) {
+      setCopiedEmpCreds(false);
+      setProvisionedEmployeeCredentialsModal(newlyProvisionedCreds);
+    }
   };
 
   // Enregistrer un acte dans le Dossier RH (Congé, Infraction, Blâme, Mission, Mutation, Avancement Manuel/Auto, Rupture)
@@ -4330,6 +4549,17 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() =>
+                  window.dispatchEvent(new Event('mep-open-catalog-excel-import'))
+                }
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
+                title="Ouvrir le sélecteur de fichier local pour traiter des fichiers .xlsx structurés et mettre à jour le stock automatiquement"
+              >
+                <FileDown className="w-3.5 h-3.5" />
+                <span>Importer en masse (.xlsx)</span>
+              </button>
               <button
                 onClick={() =>
                   openCreateCatalogModal('service', 'Déplacements, Missions & Services')
@@ -5681,10 +5911,45 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
       {activeSubModule === 'employees' && (
         <div className="space-y-6">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div>
+            <div className="space-y-2">
               <h1 className="text-xl font-bold text-slate-900 dark:text-white font-display">
-                Personnel & Carrières
+                Personnel &amp; Carrières
               </h1>
+              <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPersonnelSubTab('all')}
+                  className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    personnelSubTab === 'all'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Vue Complète RH
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPersonnelSubTab('payroll_leaves')}
+                  className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    personnelSubTab === 'payroll_leaves'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Paie &amp; Congés Automatisés
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPersonnelSubTab('directory')}
+                  className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    personnelSubTab === 'directory'
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Annuaire &amp; Dossiers ({employees.length})
+                </button>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {employees.length > 0 && (
@@ -5700,15 +5965,33 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      exportEmployeesDirectoryToPDF(
-                        employees,
-                        currency,
-                        companyName,
-                        companyLogo,
-                        docCustomization
-                      )
-                    }
+                    onClick={() => {
+                      const activeCount = employees.filter((e) => e.status === 'active').length;
+                      requestBulkExportConfirmation({
+                        title: 'Registre complet du personnel (PDF)',
+                        description:
+                          'Génération du registre officiel des collaborateurs et contrats au format PDF A4.',
+                        format: 'PDF',
+                        fileCount: 1,
+                        recordCount: employees.length,
+                        dataBreakdown: [
+                          { label: 'Fiches collaborateurs', count: employees.length, unitLabel: 'fiche(s)' },
+                          { label: 'Collaborateurs actifs', count: activeCount, unitLabel: 'actif(s)' },
+                        ],
+                        fileNamesPreview: [
+                          `Registre_Personnel_${(companyName || 'Entreprise').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 24)}_${new Date().toISOString().slice(0, 10)}.pdf`,
+                        ],
+                        onConfirm: () => {
+                          exportEmployeesDirectoryToPDF(
+                            employees,
+                            currency,
+                            companyName,
+                            companyLogo,
+                            docCustomization
+                          );
+                        },
+                      });
+                    }}
                     className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     <FileDown className="w-3.5 h-3.5 text-blue-600" />
@@ -5716,7 +5999,27 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => exportEmployeesDirectoryToExcel(employees)}
+                    onClick={() => {
+                      const activeCount = employees.filter((e) => e.status === 'active').length;
+                      requestBulkExportConfirmation({
+                        title: 'Export complet du personnel (Excel)',
+                        description:
+                          'Export massif du registre RH (salaires, postes, contrats et coordonnées) vers un classeur Excel.',
+                        format: 'Excel',
+                        fileCount: 1,
+                        recordCount: employees.length,
+                        dataBreakdown: [
+                          { label: 'Employés exportés', count: employees.length, unitLabel: 'ligne(s)' },
+                          { label: 'Contrats actifs', count: activeCount, unitLabel: 'actif(s)' },
+                        ],
+                        fileNamesPreview: [
+                          `Registre_Personnel_${new Date().toISOString().slice(0, 10)}.xlsx`,
+                        ],
+                        onConfirm: () => {
+                          exportEmployeesDirectoryToExcel(employees);
+                        },
+                      });
+                    }}
                     className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
@@ -5801,9 +6104,35 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
             </div>
           </div>
 
-          {/* Graphique de Suivi de la Masse Salariale Mensuelle & Évolution des Effectifs (RH & Paie) */}
-          {renderHrPayrollEvolutionWidget()}
+          {/* Module Intégré d'Automatisation RH : Gestion de la Paie & des Congés */}
+          {(personnelSubTab === 'all' || personnelSubTab === 'payroll_leaves') && (
+            <PersonnelPayrollLeaveModule
+              employees={employees}
+              setEmployees={setEmployees}
+              payslips={payslips}
+              setPayslips={setPayslips}
+              attendanceRecords={attendanceRecords}
+              currency={currency}
+              companyName={companyName}
+              companyLogo={companyLogo}
+              currentUserName={currentUserName}
+              countryNorm={countryNorm}
+              payrollPeriod={payrollPeriod}
+              setPayrollPeriod={setPayrollPeriod}
+              onRecordAuditTrace={onRecordAuditTrace}
+              onTriggerToast={onTriggerToast}
+              onOpenSinglePayslipModal={(empId) => {
+                setPayEmployeeId(empId || employees[0]?.id || '');
+                setShowPayslipModal(true);
+              }}
+            />
+          )}
 
+          {/* Graphique de Suivi de la Masse Salariale Mensuelle & Évolution des Effectifs (RH & Paie) */}
+          {personnelSubTab !== 'payroll_leaves' && renderHrPayrollEvolutionWidget()}
+
+          {personnelSubTab !== 'payroll_leaves' && (
+          <>
           {/* Gestion des Catégories de Personnel personnalisables */}
           <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/40 dark:bg-indigo-950/20 p-4 space-y-2.5 text-xs">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -6060,14 +6389,43 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
                                 Accès révoqué (Fin de contrat)
                               </span>
                             ) : linkedAccount ? (
-                              <div className="space-y-0.5">
+                              <div className="space-y-1">
                                 <span className="px-2 py-0.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[10px] font-semibold inline-flex items-center gap-1">
                                   <CheckCircle2 className="w-3 h-3" />
-                                  <span>Compte Actif ({linkedAccount.role.toUpperCase()})</span>
+                                  <span>
+                                    {linkedAccount.accountPortalType === 'personnel_24_7'
+                                      ? 'Compte Personnel 24h/7j'
+                                      : `Compte Actif (${linkedAccount.role.toUpperCase()})`}
+                                  </span>
                                 </span>
                                 <div className="text-[10px] font-mono text-slate-500">
-                                  {linkedAccount.email}
+                                  {linkedAccount.employeeMatricule || emp.matricule}
+                                  {emp.email ? ` · ${emp.email}` : ''}
                                 </div>
+                                {linkedAccount.mustChangePassword && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCopiedEmpCreds(false);
+                                      setProvisionedEmployeeCredentialsModal({
+                                        fullName: emp.fullName,
+                                        matricule: emp.matricule,
+                                        email: emp.email || '',
+                                        defaultPassword:
+                                          linkedAccount.defaultPassword ||
+                                          linkedAccount.currentPassword ||
+                                          '',
+                                        phone: emp.phone,
+                                        companyName,
+                                        position: emp.position,
+                                      });
+                                    }}
+                                    className="px-2 py-0.5 rounded border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:bg-amber-100"
+                                  >
+                                    <KeyRound className="w-3 h-3" />
+                                    <span>Transmettre 1er Accès</span>
+                                  </button>
+                                )}
                               </div>
                             ) : (
                               onOpenCreateCollaboratorForEmployee && (
@@ -6202,6 +6560,8 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
                 </table>
               </div>
             </div>
+          )}
+          </>
           )}
         </div>
       )}
@@ -6581,6 +6941,20 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Export CSV Consolidé des Charges Patronales & Salariales par Employé sur Période */}
+          <PayrollConsolidatedChargesExportBar
+            employees={employees}
+            payslips={payslips}
+            companyName={companyName}
+            currency={currency}
+            defaultPeriod={payrollPeriod}
+            employeeSocialPct={countryNorm.employeeSocialPct}
+            employerSocialPct={countryNorm.employerSocialPct}
+            incomeTaxPct={countryNorm.incomeTaxPct}
+            onRecordAuditTrace={onRecordAuditTrace}
+            onTriggerToast={onTriggerToast}
+          />
 
           {/* Graphique de Suivi de la Masse Salariale Mensuelle & Évolution des Effectifs (RH & Paie) */}
           {renderHrPayrollEvolutionWidget()}
@@ -8785,6 +9159,43 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
                 </div>
               </div>
 
+              {!editingEmpId && (
+                <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-900/70 bg-indigo-50/60 dark:bg-indigo-950/25 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-indigo-900 dark:text-indigo-200 inline-flex items-center gap-1.5 text-[11px] uppercase tracking-wide">
+                      <KeyRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                      <span>Compte Personnel 24h/7j Créé Automatiquement à l&apos;Embauche</span>
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                      Changement MDP 1ère connexion obligatoire
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
+                    <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                      <div className="text-[10px] text-slate-500">Identifiant Principal (Matricule)</div>
+                      <div className="font-mono font-bold text-blue-700 dark:text-blue-300 mt-0.5">
+                        {empMatricule}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                      <div className="text-[10px] text-slate-500">Identifiant Alternatif (E-mail)</div>
+                      <div className="font-mono font-semibold text-slate-700 dark:text-slate-200 mt-0.5 truncate">
+                        {empEmail.trim().toLowerCase() || 'Optionnel (si renseigné)'}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900">
+                      <div className="text-[10px] text-slate-500">Mot de passe par défaut auto-généré</div>
+                      <div className="font-mono font-extrabold text-indigo-700 dark:text-indigo-300 mt-0.5">
+                        {empAutoDefaultPassword || 'Génération auto...'}
+                      </div>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-slate-600 dark:text-slate-400">
+                    Les paramètres générés (N° Matricule ou E-mail s&apos;il est renseigné + mot de passe par défaut) seront affichés à la validation de l&apos;embauche pour transmission au salarié et modification dès sa première connexion sur la page unique d&apos;authentification.
+                  </p>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block font-medium mb-1">N° CNI / Pièce d&apos;identité *</label>
@@ -9067,6 +9478,143 @@ export const ErpModulesView: React.FC<ErpModulesProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL: IDENTIFIANTS DU COMPTE PERSONNEL CRÉÉ AUTOMATIQUEMENT À L'EMBAUCHE
+      ===================================================================== */}
+      {provisionedEmployeeCredentialsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-xs p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-indigo-200 dark:border-indigo-900 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4 text-xs">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-indigo-600 text-white shrink-0">
+                  <KeyRound className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Compte Personnel Créé Automatiquement
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {provisionedEmployeeCredentialsModal.fullName} ·{' '}
+                    {provisionedEmployeeCredentialsModal.position || 'Salarié'} (
+                    {provisionedEmployeeCredentialsModal.companyName})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProvisionedEmployeeCredentialsModal(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 py-1 border-b border-slate-200/70 dark:border-slate-800">
+                <span className="text-slate-500 font-medium">Identifiant 1 (N° Matricule unique)</span>
+                <span className="font-mono font-extrabold text-blue-600 dark:text-blue-400">
+                  {provisionedEmployeeCredentialsModal.matricule}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 py-1 border-b border-slate-200/70 dark:border-slate-800">
+                <span className="text-slate-500 font-medium">Identifiant 2 (E-mail si renseigné)</span>
+                <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                  {provisionedEmployeeCredentialsModal.email || 'Non renseigné — Utiliser le N° Matricule'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 py-1">
+                <span className="text-slate-500 font-medium">Mot de passe par défaut auto-généré</span>
+                <span className="px-2.5 py-1 rounded-md bg-indigo-100 dark:bg-indigo-950 font-mono font-extrabold text-indigo-700 dark:text-indigo-300">
+                  {provisionedEmployeeCredentialsModal.defaultPassword}
+                </span>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-[11px] leading-relaxed">
+              Transmettez ces paramètres au salarié pour sa première authentification sur la page de connexion unique de l&apos;application. Il sera invité à définir son mot de passe personnel dès sa première connexion.
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const msg = [
+                      `Paramètres de connexion Personnel — ${provisionedEmployeeCredentialsModal.companyName}`,
+                      `Salarié : ${provisionedEmployeeCredentialsModal.fullName}`,
+                      `N° Matricule : ${provisionedEmployeeCredentialsModal.matricule}`,
+                      provisionedEmployeeCredentialsModal.email
+                        ? `E-mail : ${provisionedEmployeeCredentialsModal.email}`
+                        : null,
+                      `Mot de passe par défaut : ${provisionedEmployeeCredentialsModal.defaultPassword}`,
+                      `Connexion via : Page d'authentification unique (à modifier dès la 1ère connexion).`,
+                    ]
+                      .filter(Boolean)
+                      .join('\n');
+                    navigator.clipboard?.writeText(msg).catch(() => {});
+                    setCopiedEmpCreds(true);
+                    onTriggerToast('Paramètres de connexion copiés dans le presse-papiers.');
+                  }}
+                  className="px-3 py-2 rounded-lg bg-slate-900 dark:bg-slate-800 hover:bg-slate-700 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedEmpCreds ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedEmpCreds ? 'Copié' : 'Copier les accès'}</span>
+                </button>
+
+                {provisionedEmployeeCredentialsModal.email && (
+                  <a
+                    href={`mailto:${encodeURIComponent(
+                      provisionedEmployeeCredentialsModal.email
+                    )}?subject=${encodeURIComponent(
+                      `Vos accès personnels — ${provisionedEmployeeCredentialsModal.companyName}`
+                    )}&body=${encodeURIComponent(
+                      `Bonjour ${provisionedEmployeeCredentialsModal.fullName},\n\nVotre compte personnel a été créé suite à votre embauche chez ${provisionedEmployeeCredentialsModal.companyName}.\n\nIdentifiant (N° Matricule) : ${provisionedEmployeeCredentialsModal.matricule}\nOu E-mail : ${provisionedEmployeeCredentialsModal.email}\nMot de passe par défaut : ${provisionedEmployeeCredentialsModal.defaultPassword}\n\nConnectez-vous sur la page d'authentification unique de l'application et modifiez votre mot de passe lors de cette première connexion.`
+                    )}`}
+                    className="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    <span>Envoyer par E-mail</span>
+                  </a>
+                )}
+
+                {provisionedEmployeeCredentialsModal.phone && (
+                  <a
+                    href={`https://wa.me/${provisionedEmployeeCredentialsModal.phone.replace(
+                      /[^0-9]/g,
+                      ''
+                    )}?text=${encodeURIComponent(
+                      `Bonjour ${provisionedEmployeeCredentialsModal.fullName}, voici vos paramètres de connexion (${provisionedEmployeeCredentialsModal.companyName}) :\nMatricule : ${provisionedEmployeeCredentialsModal.matricule}${
+                        provisionedEmployeeCredentialsModal.email
+                          ? `\nE-mail : ${provisionedEmployeeCredentialsModal.email}`
+                          : ''
+                      }\nMot de passe par défaut : ${provisionedEmployeeCredentialsModal.defaultPassword}\nÀ modifier dès votre première connexion.`
+                    )}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>WhatsApp</span>
+                  </a>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setProvisionedEmployeeCredentialsModal(null)}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer"
+              >
+                Fermer
+              </button>
+            </div>
           </div>
         </div>
       )}

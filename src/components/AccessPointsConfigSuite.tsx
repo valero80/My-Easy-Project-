@@ -1022,21 +1022,14 @@ export const AccessPointsConfigurationModule: React.FC<AccessPointsConfiguration
 
   return (
     <div className="space-y-6">
-      {/* En-tête Souverain du Module Paramétrage des Points d'Accès */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-gradient-to-r from-slate-900 via-[#0A2558] to-slate-900 p-6 text-white shadow-lg">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-amber-300 font-mono">
-              <ShieldCheck className="w-4 h-4 text-amber-400" />
-              <span>GOUVERNANCE SOUVERAINE SUPER-ADMIN</span>
-              <span>·</span>
-              <span>MATRICE RBAC PAR FONCTION, MODULE, SERVICE &amp; FONCTIONNALITÉ</span>
-            </div>
-            <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white">
+          <div className="space-y-1">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               Paramétrage des Points d&apos;Accès
             </h1>
-            <p className="text-xs sm:text-sm text-slate-300 max-w-3xl">
-              Définissez avec précision les droits d&apos;accès des utilisateurs de <strong className="text-white">{companyName}</strong> en fonction des différents <strong className="text-amber-300">modules applicatifs</strong>, <strong className="text-sky-300">services Cloud (Stripe, Twilio, Vercel)</strong> et <strong className="text-emerald-300">fonctionnalités métier</strong>, selon les différentes fonctions exercées au sein de l&apos;entreprise.
+            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-2xl">
+              Gestion des droits d&apos;accès par fonction et par module pour <strong>{companyName}</strong>.
             </p>
           </div>
 
@@ -1062,7 +1055,7 @@ export const AccessPointsConfigurationModule: React.FC<AccessPointsConfiguration
                 <button
                   type="button"
                   onClick={handleResetToDefaultMatrix}
-                  className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                  className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
                   title="Restaurer les droits d'accès par défaut"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
@@ -1073,45 +1066,32 @@ export const AccessPointsConfigurationModule: React.FC<AccessPointsConfiguration
           </div>
         </div>
 
-        {/* Synthèse chiffrée en temps réel */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-5 pt-4 border-t border-white/10 text-xs">
-          <div className="bg-white/5 rounded-xl p-3 border border-white/10">
-            <div className="text-slate-300 font-medium">Fonctions d&apos;Utilisateurs Configurées</div>
-            <div className="text-lg font-extrabold font-mono text-white mt-0.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 text-xs">
+          <div className="bg-slate-50 dark:bg-slate-950 rounded-xl p-3 border border-slate-200/80 dark:border-slate-800">
+            <div className="text-slate-500 dark:text-slate-400 font-medium">Fonctions configurées</div>
+            <div className="text-lg font-extrabold font-mono text-slate-900 dark:text-white mt-0.5">
               {accessConfig.functions.length} fonctions
             </div>
-            <div className="text-[11px] text-slate-400">
-              Hiérarchie &amp; profils métiers actifs
-            </div>
           </div>
 
-          <div className="bg-white/5 rounded-xl p-3 border border-white/10">
-            <div className="text-slate-300 font-medium">Modules ERP Contrôlés</div>
-            <div className="text-lg font-extrabold font-mono text-sky-300 mt-0.5">
+          <div className="bg-slate-50 dark:bg-slate-950 rounded-xl p-3 border border-slate-200/80 dark:border-slate-800">
+            <div className="text-slate-500 dark:text-slate-400 font-medium">Modules</div>
+            <div className="text-lg font-extrabold font-mono text-blue-600 dark:text-sky-300 mt-0.5">
               {ACCESS_POINTS_CATALOG.filter((p) => p.category === 'modules_erp').length} modules
             </div>
-            <div className="text-[11px] text-slate-400">
-              Navigation &amp; espaces opérationnels
-            </div>
           </div>
 
-          <div className="bg-white/5 rounded-xl p-3 border border-white/10">
-            <div className="text-slate-300 font-medium">Services Cloud &amp; Connecteurs</div>
-            <div className="text-lg font-extrabold font-mono text-amber-300 mt-0.5">
+          <div className="bg-slate-50 dark:bg-slate-950 rounded-xl p-3 border border-slate-200/80 dark:border-slate-800">
+            <div className="text-slate-500 dark:text-slate-400 font-medium">Services connectés</div>
+            <div className="text-lg font-extrabold font-mono text-amber-600 dark:text-amber-300 mt-0.5">
               {ACCESS_POINTS_CATALOG.filter((p) => p.category === 'services_cloud').length} services
             </div>
-            <div className="text-[11px] text-slate-400">
-              Stripe, Twilio &amp; Vercel Edge
-            </div>
           </div>
 
-          <div className="bg-white/5 rounded-xl p-3 border border-white/10">
-            <div className="text-slate-300 font-medium">Fonctionnalités &amp; Actions Métier</div>
-            <div className="text-lg font-extrabold font-mono text-emerald-300 mt-0.5">
+          <div className="bg-slate-50 dark:bg-slate-950 rounded-xl p-3 border border-slate-200/80 dark:border-slate-800">
+            <div className="text-slate-500 dark:text-slate-400 font-medium">Capacités métier</div>
+            <div className="text-lg font-extrabold font-mono text-emerald-600 dark:text-emerald-300 mt-0.5">
               {ACCESS_POINTS_CATALOG.filter((p) => p.category === 'fonctionnalites_metier').length} capacités
-            </div>
-            <div className="text-[11px] text-slate-400">
-              Validations, règlements, paie, audits
             </div>
           </div>
         </div>

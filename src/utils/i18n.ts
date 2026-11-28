@@ -1371,3 +1371,633 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     themeMidnight: 'Mitternacht',
   },
 };
+
+export interface SupportedClientLanguageOption {
+  code: Language;
+  shortLabel: string;
+  nativeName: string;
+  frenchLabel: string;
+}
+
+export const SUPPORTED_CLIENT_LANGUAGES: SupportedClientLanguageOption[] = [
+  { code: 'fr', shortLabel: 'FR', nativeName: 'Français', frenchLabel: 'Français (FR)' },
+  { code: 'en', shortLabel: 'EN', nativeName: 'English', frenchLabel: 'Anglais (EN)' },
+  { code: 'es', shortLabel: 'ES', nativeName: 'Español', frenchLabel: 'Espagnol (ES)' },
+  { code: 'de', shortLabel: 'DE', nativeName: 'Deutsch', frenchLabel: 'Allemand (DE)' },
+];
+
+export function resolveClientPreferredLanguage(
+  rawLang?: string | null,
+  fallback: Language = 'fr'
+): Language {
+  if (!rawLang) return fallback;
+  const cleaned = rawLang.trim().toLowerCase().slice(0, 2);
+  if (cleaned === 'fr' || cleaned === 'en' || cleaned === 'es' || cleaned === 'de') {
+    return cleaned;
+  }
+  return fallback;
+}
+
+export interface InvoicePdfDictionary {
+  language: Language;
+  languageLabel: string;
+  docTitles: Record<'quote' | 'proforma' | 'invoice', string>;
+  defaultDocTitle: string;
+  landscapeSuffix: string;
+  detailedReportSuffix: string;
+  issueDateLabel: string;
+  dueDateLabel: string;
+  currencyLabel: string;
+  clientCurrencyLabel: string;
+  statusLabel: string;
+  draftBadgeLabel: string;
+  statusMap: Record<string, string>;
+  clientCardTitle: string;
+  projectCardTitle: string;
+  projectPrefix: string;
+  emailPrefix: string;
+  addressPrefix: string;
+  milestoneEvalPrefix: string;
+  milestoneProgressPrefix: string;
+  milestoneStates: {
+    completed: string;
+    advanced: string;
+    intermediate: string;
+    kickoff: string;
+  };
+  evaluationSummaryPrefix: string;
+  laborIncludedNote: string;
+  printedInClientCurrencyPrefix: string;
+  exchangeRatePrefix: string;
+  providerCurrencyPrefix: string;
+  officialCurrencyPrefix: string;
+  dedicatedAccountPrefix: string;
+  tableHeaders: {
+    ref: string;
+    descWithLabor: string;
+    descWithoutLabor: string;
+    qty: string;
+    unitPriceHT: string;
+    totalHT: string;
+  };
+  rubriqueWord: string;
+  tradeCategoryWord: string;
+  materialSubtotalLine: string;
+  materialSubtotalShort: string;
+  laborExecutionLine: string;
+  lumpSumLabel: string;
+  laborServiceShort: string;
+  rubriqueTotalWithLabor: string;
+  rubriqueTotalHT: string;
+  recapHeaders: {
+    rubriqueNum: string;
+    rubriqueTitle: string;
+    materialSub: string;
+    laborSub: string;
+    subTotalHT: string;
+    totalRubHT: string;
+  };
+  generalRecapWithLabor: string;
+  generalRecapHT: string;
+  detailedReportHeaders: {
+    lotPhase: string;
+    tradeLines: string;
+    lineCount: string;
+    budgetWeight: string;
+    milestoneStatus: string;
+    shareTTC: string;
+    allTrades: string;
+    linesUnit: string;
+    milestoneShort: string;
+    execSynthesis: string;
+    collectedShort: string;
+    remainingShort: string;
+  };
+  summaryLabels: {
+    subMaterial: string;
+    subServices: string;
+    subLabor: string;
+    totalHT: string;
+    vatWithRate: (rate: number) => string;
+    vatExempt: string;
+    netToPayTTC: (curr: string) => string;
+    netToPayHT: (curr: string) => string;
+    alreadyPaid: string;
+    remainingBalance: string;
+    equivalent: (curr: string) => string;
+  };
+  paymentTermsHeading: string;
+  defaultPaymentTerms: string;
+  fxClientPrintClause: (
+    clientCurr: string,
+    provCurr: string,
+    rate: number,
+    provAmountFormatted: string
+  ) => string;
+  fxIndicativeClause: (
+    clientCurr: string,
+    clientAmountFormatted: string,
+    provCurr: string,
+    rate: number
+  ) => string;
+  confidentialNotesPrefix: string;
+  confidentialNotesBanner: string;
+  qrPaymentTitle: (docTitle: string, docNumber: string) => string;
+  qrPaymentDesc: (amountFormatted: string, curr: string) => string;
+  qrTokenPrefix: string;
+  clientApprovalNatural: string;
+  clientApprovalLegal: string;
+  signatoryPrefix: string;
+  clientSigHint: string;
+  providerSigHint: string;
+  defaultSignatoryTitle: string;
+}
+
+export const INVOICE_PDF_TRANSLATIONS: Record<Language, InvoicePdfDictionary> = {
+  fr: {
+    language: 'fr',
+    languageLabel: 'Français (FR)',
+    docTitles: {
+      quote: 'DEVIS ESTIMATIF',
+      proforma: 'FACTURE PROFORMA',
+      invoice: 'FACTURE OFFICIELLE',
+    },
+    defaultDocTitle: 'DOCUMENT FINANCIER',
+    landscapeSuffix: 'FORMAT PAYSAGE',
+    detailedReportSuffix: 'RAPPORT DÉTAILLÉ DE PROJET',
+    issueDateLabel: 'Émission',
+    dueDateLabel: 'Échéance',
+    currencyLabel: 'Devise',
+    clientCurrencyLabel: 'Devise Client',
+    statusLabel: 'STATUT',
+    draftBadgeLabel: 'BROUILLON',
+    statusMap: {
+      draft: 'BROUILLON',
+      sent: 'ÉMIS',
+      partial: 'PARTIEL',
+      paid: 'PAYÉ',
+      overdue: 'EN RETARD',
+      cancelled: 'ANNULÉ',
+    },
+    clientCardTitle: 'CLIENT / MAÎTRE D’OUVRAGE DESTINATAIRE',
+    projectCardTitle: 'RÉFÉRENCES, DEVISE & ÉVALUATION DU PROJET',
+    projectPrefix: 'Projet',
+    emailPrefix: 'Email',
+    addressPrefix: 'Adresse',
+    milestoneEvalPrefix: 'Évaluation & Jalon validé du projet',
+    milestoneProgressPrefix: 'Avancement jalon projet',
+    milestoneStates: {
+      completed: 'Achevé & Conforme',
+      advanced: 'Phase Avancée Validée',
+      intermediate: 'Exécution Intermédiaire',
+      kickoff: 'Démarrage & Cadrage',
+    },
+    evaluationSummaryPrefix: "Bilan d'évaluation",
+    laborIncludedNote: "Main d'Œuvre d'Exécution : Incluse et appliquée par rubrique",
+    printedInClientCurrencyPrefix: 'Imprimé en Devise Client',
+    exchangeRatePrefix: 'Taux',
+    providerCurrencyPrefix: 'Devise Prestataire',
+    officialCurrencyPrefix: 'Devise officielle ISO 4217',
+    dedicatedAccountPrefix: 'Compte dédié',
+    tableHeaders: {
+      ref: 'Réf',
+      descWithLabor: 'Rubriques, Fournitures de Matériel & Main d’Œuvre par Corps de Métier',
+      descWithoutLabor: 'Rubriques, Produits & Prestations par Corps de Métier',
+      qty: 'Qté',
+      unitPriceHT: 'P.U. HT',
+      totalHT: 'Total HT',
+    },
+    rubriqueWord: 'RUBRIQUE',
+    tradeCategoryWord: 'CORPS DE MÉTIER',
+    materialSubtotalLine: "Sous-Total Coût d'Achat du Matériel",
+    materialSubtotalShort: 'Sous-Total Matériel',
+    laborExecutionLine: "Main d'Œuvre d'Exécution & Pose",
+    lumpSumLabel: 'Forfait',
+    laborServiceShort: 'Prestation M.O',
+    rubriqueTotalWithLabor: "TOTAL RUBRIQUE (Matériel + Main d'Œuvre)",
+    rubriqueTotalHT: 'TOTAL RUBRIQUE HT',
+    recapHeaders: {
+      rubriqueNum: 'N° Rubrique',
+      rubriqueTitle: 'Intitulé de la Rubrique & Corps de Métier',
+      materialSub: 'Sous-Total Matériel',
+      laborSub: 'Sous-Total M.O',
+      subTotalHT: 'Sous-Total HT',
+      totalRubHT: 'Total Rubrique HT',
+    },
+    generalRecapWithLabor: 'RÉCAPITULATIF GÉNÉRAL DES SOUS-TOTAUX',
+    generalRecapHT: 'RÉCAPITULATIF GÉNÉRAL DES RUBRIQUES HT',
+    detailedReportHeaders: {
+      lotPhase: 'Lot / Phase',
+      tradeLines: 'Corps de Métier & Lignes Analytiques',
+      lineCount: 'Nb Postes',
+      budgetWeight: 'Poids Budgétaire (%)',
+      milestoneStatus: 'Statut Jalon Projet',
+      shareTTC: 'Quote-Part TTC',
+      allTrades: 'Tous Corps d’État',
+      linesUnit: 'ligne(s)',
+      milestoneShort: 'Jalon',
+      execSynthesis: 'SYNTHÈSE EXÉCUTIVE DU PROJET',
+      collectedShort: 'Encaissé',
+      remainingShort: 'Solde Restant',
+    },
+    summaryLabels: {
+      subMaterial: 'Sous-Total Matériel :',
+      subServices: 'Sous-Total Prestations :',
+      subLabor: 'Sous-Total Main d’Œuvre :',
+      totalHT: 'Total Hors Taxes (HT) :',
+      vatWithRate: (rate) => `TVA (${rate}%) :`,
+      vatExempt: 'TVA (Exonérée 0%) :',
+      netToPayTTC: (curr) => `NET À PAYER TTC (${curr}) :`,
+      netToPayHT: (curr) => `NET À PAYER HT (${curr}) :`,
+      alreadyPaid: 'Montant déjà encaissé :',
+      remainingBalance: 'Solde restant à payer :',
+      equivalent: (curr) => `Équivalent (${curr}) :`,
+    },
+    paymentTermsHeading: 'MODALITÉS, DEVISE & COMPTE DE RÈGLEMENT :',
+    defaultPaymentTerms:
+      'Règlement par virement bancaire ou Mobile Money sur le compte dédié du projet.',
+    fxClientPrintClause: (clientCurr, provCurr, rate, provAmountFormatted) =>
+      `Conversion en devise client (${clientCurr}) au taux 1 ${provCurr} = ${rate} ${clientCurr}. Contre-valeur prestataire : ${provAmountFormatted} ${provCurr}.`,
+    fxIndicativeClause: (clientCurr, clientAmountFormatted, provCurr, rate) =>
+      `Contre-valeur indicative en devise client (${clientCurr}) : ${clientAmountFormatted} ${clientCurr} (1 ${provCurr} = ${rate} ${clientCurr}).`,
+    confidentialNotesPrefix: 'Notes confidentielles',
+    confidentialNotesBanner: 'NOTES CONFIDENTIELLES (DÉCHIFFRÉES) :',
+    qrPaymentTitle: (docTitle, docNumber) =>
+      `PAIEMENT INSTANTANÉ PAR SCAN QR CODE — ${docTitle} (${docNumber})`,
+    qrPaymentDesc: (amountFormatted, curr) =>
+      `Scannez ce QR Code avec votre smartphone pour régler directement la somme de ${amountFormatted} ${curr} (Carte Stripe, Mobile Money ou Virement).`,
+    qrTokenPrefix: 'Jeton QR',
+    clientApprovalNatural: 'BON POUR ACCORD (CLIENT — PERSONNE PHYSIQUE)',
+    clientApprovalLegal: 'BON POUR ACCORD (CLIENT — PERSONNE MORALE)',
+    signatoryPrefix: 'Signataire',
+    clientSigHint: 'Date, signature et cachet précédés de « Lu et approuvé »',
+    providerSigHint: 'Signature autorisée et cachet officiel de l’entreprise',
+    defaultSignatoryTitle: 'LA DIRECTION GÉNÉRALE',
+  },
+  en: {
+    language: 'en',
+    languageLabel: 'English (EN)',
+    docTitles: {
+      quote: 'ESTIMATE / QUOTE',
+      proforma: 'PROFORMA INVOICE',
+      invoice: 'OFFICIAL INVOICE',
+    },
+    defaultDocTitle: 'FINANCIAL DOCUMENT',
+    landscapeSuffix: 'LANDSCAPE FORMAT',
+    detailedReportSuffix: 'DETAILED PROJECT REPORT',
+    issueDateLabel: 'Issued',
+    dueDateLabel: 'Due Date',
+    currencyLabel: 'Currency',
+    clientCurrencyLabel: 'Client Currency',
+    statusLabel: 'STATUS',
+    draftBadgeLabel: 'DRAFT',
+    statusMap: {
+      draft: 'DRAFT',
+      sent: 'ISSUED',
+      partial: 'PARTIAL',
+      paid: 'PAID',
+      overdue: 'OVERDUE',
+      cancelled: 'CANCELLED',
+    },
+    clientCardTitle: 'BILL TO / CLIENT DETAILS',
+    projectCardTitle: 'PROJECT REFERENCES, CURRENCY & EVALUATION',
+    projectPrefix: 'Project',
+    emailPrefix: 'Email',
+    addressPrefix: 'Address',
+    milestoneEvalPrefix: 'Validated Project Milestone & Evaluation',
+    milestoneProgressPrefix: 'Project Milestone Progress',
+    milestoneStates: {
+      completed: 'Completed & Verified',
+      advanced: 'Advanced Phase Approved',
+      intermediate: 'In-Progress Execution',
+      kickoff: 'Initiation & Scoping',
+    },
+    evaluationSummaryPrefix: 'Evaluation Summary',
+    laborIncludedNote: 'Execution Labor: Included and allocated per section',
+    printedInClientCurrencyPrefix: 'Printed in Client Currency',
+    exchangeRatePrefix: 'Rate',
+    providerCurrencyPrefix: 'Provider Currency',
+    officialCurrencyPrefix: 'Official ISO 4217 Currency',
+    dedicatedAccountPrefix: 'Dedicated Account',
+    tableHeaders: {
+      ref: 'Ref',
+      descWithLabor: 'Sections, Material Supplies & Labor by Trade',
+      descWithoutLabor: 'Sections, Products & Services by Trade',
+      qty: 'Qty',
+      unitPriceHT: 'Unit Excl. Tax',
+      totalHT: 'Total Excl. Tax',
+    },
+    rubriqueWord: 'SECTION',
+    tradeCategoryWord: 'TRADE',
+    materialSubtotalLine: 'Material Supply Cost Subtotal',
+    materialSubtotalShort: 'Material Subtotal',
+    laborExecutionLine: 'Execution & Installation Labor',
+    lumpSumLabel: 'Lump Sum',
+    laborServiceShort: 'Labor Service',
+    rubriqueTotalWithLabor: 'SECTION TOTAL (Materials + Labor)',
+    rubriqueTotalHT: 'SECTION TOTAL EXCL. TAX',
+    recapHeaders: {
+      rubriqueNum: 'Section #',
+      rubriqueTitle: 'Section Title & Trade Category',
+      materialSub: 'Material Subtotal',
+      laborSub: 'Labor Subtotal',
+      subTotalHT: 'Subtotal Excl. Tax',
+      totalRubHT: 'Section Total Excl. Tax',
+    },
+    generalRecapWithLabor: 'GENERAL SUBTOTALS SUMMARY',
+    generalRecapHT: 'GENERAL SECTIONS SUMMARY EXCL. TAX',
+    detailedReportHeaders: {
+      lotPhase: 'Lot / Phase',
+      tradeLines: 'Trade Category & Analytical Lines',
+      lineCount: 'Items',
+      budgetWeight: 'Budget Share (%)',
+      milestoneStatus: 'Milestone Status',
+      shareTTC: 'Share Incl. Tax',
+      allTrades: 'All Trades',
+      linesUnit: 'line(s)',
+      milestoneShort: 'Milestone',
+      execSynthesis: 'EXECUTIVE PROJECT SUMMARY',
+      collectedShort: 'Collected',
+      remainingShort: 'Balance Due',
+    },
+    summaryLabels: {
+      subMaterial: 'Material Subtotal:',
+      subServices: 'Services Subtotal:',
+      subLabor: 'Labor Subtotal:',
+      totalHT: 'Subtotal Excl. Tax:',
+      vatWithRate: (rate) => `VAT (${rate}%):`,
+      vatExempt: 'VAT (Exempt 0%):',
+      netToPayTTC: (curr) => `TOTAL DUE INCL. TAX (${curr}):`,
+      netToPayHT: (curr) => `TOTAL DUE EXCL. TAX (${curr}):`,
+      alreadyPaid: 'Amount Paid:',
+      remainingBalance: 'Balance Due:',
+      equivalent: (curr) => `Equivalent (${curr}):`,
+    },
+    paymentTermsHeading: 'PAYMENT TERMS, CURRENCY & SETTLEMENT ACCOUNT:',
+    defaultPaymentTerms:
+      'Payment by bank wire transfer or Mobile Money to the dedicated project account.',
+    fxClientPrintClause: (clientCurr, provCurr, rate, provAmountFormatted) =>
+      `Converted to client currency (${clientCurr}) at 1 ${provCurr} = ${rate} ${clientCurr}. Provider countervalue: ${provAmountFormatted} ${provCurr}.`,
+    fxIndicativeClause: (clientCurr, clientAmountFormatted, provCurr, rate) =>
+      `Indicative equivalent in client currency (${clientCurr}): ${clientAmountFormatted} ${clientCurr} (1 ${provCurr} = ${rate} ${clientCurr}).`,
+    confidentialNotesPrefix: 'Confidential Notes',
+    confidentialNotesBanner: 'CONFIDENTIAL NOTES (DECRYPTED):',
+    qrPaymentTitle: (docTitle, docNumber) =>
+      `INSTANT QR CODE PAYMENT — ${docTitle} (${docNumber})`,
+    qrPaymentDesc: (amountFormatted, curr) =>
+      `Scan this QR Code with your smartphone to pay ${amountFormatted} ${curr} directly (Stripe Card, Mobile Money or Bank Transfer).`,
+    qrTokenPrefix: 'QR Token',
+    clientApprovalNatural: 'CLIENT APPROVAL (INDIVIDUAL)',
+    clientApprovalLegal: 'CLIENT APPROVAL (LEGAL ENTITY)',
+    signatoryPrefix: 'Signatory',
+    clientSigHint: 'Date, signature and stamp preceded by "Read and approved"',
+    providerSigHint: 'Authorized signature and official company stamp',
+    defaultSignatoryTitle: 'EXECUTIVE MANAGEMENT',
+  },
+  es: {
+    language: 'es',
+    languageLabel: 'Español (ES)',
+    docTitles: {
+      quote: 'PRESUPUESTO ESTIMATIVO',
+      proforma: 'FACTURA PROFORMA',
+      invoice: 'FACTURA OFICIAL',
+    },
+    defaultDocTitle: 'DOCUMENTO FINANCIERO',
+    landscapeSuffix: 'FORMATO HORIZONTAL',
+    detailedReportSuffix: 'INFORME DETALLADO DEL PROYECTO',
+    issueDateLabel: 'Emisión',
+    dueDateLabel: 'Vencimiento',
+    currencyLabel: 'Moneda',
+    clientCurrencyLabel: 'Moneda del Cliente',
+    statusLabel: 'ESTADO',
+    draftBadgeLabel: 'BORRADOR',
+    statusMap: {
+      draft: 'BORRADOR',
+      sent: 'ENVIADO',
+      partial: 'PARCIAL',
+      paid: 'PAGADO',
+      overdue: 'VENCIDO',
+      cancelled: 'CANCELADO',
+    },
+    clientCardTitle: 'CLIENTE / DESTINATARIO',
+    projectCardTitle: 'REFERENCIAS, MONEDA Y EVALUACIÓN DEL PROYECTO',
+    projectPrefix: 'Proyecto',
+    emailPrefix: 'Correo',
+    addressPrefix: 'Dirección',
+    milestoneEvalPrefix: 'Evaluación e Hito validado del proyecto',
+    milestoneProgressPrefix: 'Avance del hito del proyecto',
+    milestoneStates: {
+      completed: 'Completado y Conforme',
+      advanced: 'Fase Avanzada Validada',
+      intermediate: 'Ejecución Intermedia',
+      kickoff: 'Inicio y Alcance',
+    },
+    evaluationSummaryPrefix: 'Resumen de evaluación',
+    laborIncludedNote: 'Mano de Obra de Ejecución: Incluida y aplicada por partida',
+    printedInClientCurrencyPrefix: 'Impreso en Moneda del Cliente',
+    exchangeRatePrefix: 'Tipo de cambio',
+    providerCurrencyPrefix: 'Moneda del Proveedor',
+    officialCurrencyPrefix: 'Moneda oficial ISO 4217',
+    dedicatedAccountPrefix: 'Cuenta dedicada',
+    tableHeaders: {
+      ref: 'Ref',
+      descWithLabor: 'Partidas, Suministros de Material y Mano de Obra por Gremio',
+      descWithoutLabor: 'Partidas, Productos y Servicios por Gremio',
+      qty: 'Cant.',
+      unitPriceHT: 'P.U. Sin IVA',
+      totalHT: 'Total Sin IVA',
+    },
+    rubriqueWord: 'PARTIDA',
+    tradeCategoryWord: 'GREMIO',
+    materialSubtotalLine: 'Subtotal Coste de Material',
+    materialSubtotalShort: 'Subtotal Material',
+    laborExecutionLine: 'Mano de Obra de Ejecución e Instalación',
+    lumpSumLabel: 'Tarifa fija',
+    laborServiceShort: 'Servicio M.O.',
+    rubriqueTotalWithLabor: 'TOTAL PARTIDA (Material + Mano de Obra)',
+    rubriqueTotalHT: 'TOTAL PARTIDA SIN IVA',
+    recapHeaders: {
+      rubriqueNum: 'N° Partida',
+      rubriqueTitle: 'Título de la Partida y Gremio',
+      materialSub: 'Subtotal Material',
+      laborSub: 'Subtotal M.O.',
+      subTotalHT: 'Subtotal Sin IVA',
+      totalRubHT: 'Total Partida Sin IVA',
+    },
+    generalRecapWithLabor: 'RESUMEN GENERAL DE SUBTOTALES',
+    generalRecapHT: 'RESUMEN GENERAL DE PARTIDAS SIN IVA',
+    detailedReportHeaders: {
+      lotPhase: 'Lote / Fase',
+      tradeLines: 'Gremio y Líneas Analíticas',
+      lineCount: 'Conceptos',
+      budgetWeight: 'Peso Presup. (%)',
+      milestoneStatus: 'Estado del Hito',
+      shareTTC: 'Cuota Con IVA',
+      allTrades: 'Todos los Gremios',
+      linesUnit: 'línea(s)',
+      milestoneShort: 'Hito',
+      execSynthesis: 'SÍNTESIS EJECUTIVA DEL PROYECTO',
+      collectedShort: 'Cobrado',
+      remainingShort: 'Saldo Pendiente',
+    },
+    summaryLabels: {
+      subMaterial: 'Subtotal Material:',
+      subServices: 'Subtotal Servicios:',
+      subLabor: 'Subtotal Mano de Obra:',
+      totalHT: 'Base Imponible (Sin IVA):',
+      vatWithRate: (rate) => `IVA (${rate}%):`,
+      vatExempt: 'IVA (Exento 0%):',
+      netToPayTTC: (curr) => `TOTAL A PAGAR CON IVA (${curr}):`,
+      netToPayHT: (curr) => `TOTAL A PAGAR SIN IVA (${curr}):`,
+      alreadyPaid: 'Importe ya cobrado:',
+      remainingBalance: 'Saldo pendiente de pago:',
+      equivalent: (curr) => `Equivalente (${curr}):`,
+    },
+    paymentTermsHeading: 'CONDICIONES DE PAGO, MONEDA Y CUENTA BANCARIA:',
+    defaultPaymentTerms:
+      'Pago por transferencia bancaria o Mobile Money a la cuenta dedicada del proyecto.',
+    fxClientPrintClause: (clientCurr, provCurr, rate, provAmountFormatted) =>
+      `Conversión a moneda del cliente (${clientCurr}) al tipo 1 ${provCurr} = ${rate} ${clientCurr}. Contravalor proveedor: ${provAmountFormatted} ${provCurr}.`,
+    fxIndicativeClause: (clientCurr, clientAmountFormatted, provCurr, rate) =>
+      `Contravalor indicativo en moneda del cliente (${clientCurr}): ${clientAmountFormatted} ${clientCurr} (1 ${provCurr} = ${rate} ${clientCurr}).`,
+    confidentialNotesPrefix: 'Notas confidenciales',
+    confidentialNotesBanner: 'NOTAS CONFIDENCIALES (DESCIFRADAS):',
+    qrPaymentTitle: (docTitle, docNumber) =>
+      `PAGO INSTANTÁNEO CON CÓDIGO QR — ${docTitle} (${docNumber})`,
+    qrPaymentDesc: (amountFormatted, curr) =>
+      `Escanee este código QR con su teléfono para abonar ${amountFormatted} ${curr} directamente (Tarjeta Stripe, Mobile Money o Transferencia).`,
+    qrTokenPrefix: 'Token QR',
+    clientApprovalNatural: 'CONFORMIDAD DEL CLIENTE (PERSONA FÍSICA)',
+    clientApprovalLegal: 'CONFORMIDAD DEL CLIENTE (PERSONA JURÍDICA)',
+    signatoryPrefix: 'Firmante',
+    clientSigHint: 'Fecha, firma y sello precedidos de « Leído y aprobado »',
+    providerSigHint: 'Firma autorizada y sello oficial de la empresa',
+    defaultSignatoryTitle: 'LA DIRECCIÓN GENERAL',
+  },
+  de: {
+    language: 'de',
+    languageLabel: 'Deutsch (DE)',
+    docTitles: {
+      quote: 'ANGEBOT / KOSTENVORANSCHLAG',
+      proforma: 'PROFORMA-RECHNUNG',
+      invoice: 'OFFIZIELLE RECHNUNG',
+    },
+    defaultDocTitle: 'FINANZDOKUMENT',
+    landscapeSuffix: 'QUERFORMAT',
+    detailedReportSuffix: 'DETAILLIERTER PROJEKTBERICHT',
+    issueDateLabel: 'Ausstellung',
+    dueDateLabel: 'Fälligkeit',
+    currencyLabel: 'Währung',
+    clientCurrencyLabel: 'Kundenwährung',
+    statusLabel: 'STATUS',
+    draftBadgeLabel: 'ENTWURF',
+    statusMap: {
+      draft: 'ENTWURF',
+      sent: 'GESENDET',
+      partial: 'TEILZAHLUNG',
+      paid: 'BEZAHLT',
+      overdue: 'ÜBERFÄLLIG',
+      cancelled: 'STORNIERT',
+    },
+    clientCardTitle: 'KUNDE / RECHNUNGSEMPFÄNGER',
+    projectCardTitle: 'PROJEKTREFERENZEN, WÄHRUNG & BEWERTUNG',
+    projectPrefix: 'Projekt',
+    emailPrefix: 'E-Mail',
+    addressPrefix: 'Adresse',
+    milestoneEvalPrefix: 'Bestätigter Projektmeilenstein & Bewertung',
+    milestoneProgressPrefix: 'Projektmeilenstein-Fortschritt',
+    milestoneStates: {
+      completed: 'Abgeschlossen & Geprüft',
+      advanced: 'Fortgeschrittene Phase Freigegeben',
+      intermediate: 'Laufende Ausführung',
+      kickoff: 'Start & Planung',
+    },
+    evaluationSummaryPrefix: 'Bewertungsbericht',
+    laborIncludedNote: 'Ausführungsarbeit: Enthalten und pro Position ausgewiesen',
+    printedInClientCurrencyPrefix: 'Gedruckt in Kundenwährung',
+    exchangeRatePrefix: 'Wechselkurs',
+    providerCurrencyPrefix: 'Anbieterwährung',
+    officialCurrencyPrefix: 'Offizielle ISO-4217-Währung',
+    dedicatedAccountPrefix: 'Projektkonto',
+    tableHeaders: {
+      ref: 'Pos.',
+      descWithLabor: 'Positionen, Materiallieferungen & Arbeitsleistung nach Gewerk',
+      descWithoutLabor: 'Positionen, Produkte & Leistungen nach Gewerk',
+      qty: 'Menge',
+      unitPriceHT: 'Einzelpreis Netto',
+      totalHT: 'Gesamt Netto',
+    },
+    rubriqueWord: 'POSITION',
+    tradeCategoryWord: 'GEWERK',
+    materialSubtotalLine: 'Zwischensumme Materialkosten',
+    materialSubtotalShort: 'Zwischensumme Material',
+    laborExecutionLine: 'Ausführungs- & Montageleistung',
+    lumpSumLabel: 'Pauschale',
+    laborServiceShort: 'Arbeitsleistung',
+    rubriqueTotalWithLabor: 'SUMME POSITION (Material + Arbeit)',
+    rubriqueTotalHT: 'SUMME POSITION NETTO',
+    recapHeaders: {
+      rubriqueNum: 'Pos.-Nr.',
+      rubriqueTitle: 'Positionsbezeichnung & Gewerk',
+      materialSub: 'Zwischensumme Material',
+      laborSub: 'Zwischensumme Arbeit',
+      subTotalHT: 'Zwischensumme Netto',
+      totalRubHT: 'Positionssumme Netto',
+    },
+    generalRecapWithLabor: 'GESAMTÜBERSICHT DER ZWISCHENSUMMEN',
+    generalRecapHT: 'GESAMTÜBERSICHT DER POSITIONEN NETTO',
+    detailedReportHeaders: {
+      lotPhase: 'Los / Phase',
+      tradeLines: 'Gewerk & Analytische Positionen',
+      lineCount: 'Posten',
+      budgetWeight: 'Budgetanteil (%)',
+      milestoneStatus: 'Meilenstein-Status',
+      shareTTC: 'Anteil Brutto',
+      allTrades: 'Alle Gewerke',
+      linesUnit: 'Position(en)',
+      milestoneShort: 'Meilenstein',
+      execSynthesis: 'MANAGEMENT-ZUSAMMENFASSUNG DES PROJEKTS',
+      collectedShort: 'Eingegangen',
+      remainingShort: 'Restbetrag',
+    },
+    summaryLabels: {
+      subMaterial: 'Zwischensumme Material:',
+      subServices: 'Zwischensumme Leistungen:',
+      subLabor: 'Zwischensumme Arbeit:',
+      totalHT: 'Gesamtbetrag Netto:',
+      vatWithRate: (rate) => `MwSt. (${rate}%):`,
+      vatExempt: 'MwSt. (Steuerfrei 0%):',
+      netToPayTTC: (curr) => `GESAMTBETRAG BRUTTO (${curr}):`,
+      netToPayHT: (curr) => `GESAMTBETRAG NETTO (${curr}):`,
+      alreadyPaid: 'Bereits bezahlt:',
+      remainingBalance: 'Offener Restbetrag:',
+      equivalent: (curr) => `Gegenwert (${curr}):`,
+    },
+    paymentTermsHeading: 'ZAHLUNGSBEDINGUNGEN, WÄHRUNG & ZAHLUNGSKONTO:',
+    defaultPaymentTerms:
+      'Zahlung per Banküberweisung oder Mobile Money auf das zugeordnete Projektkonto.',
+    fxClientPrintClause: (clientCurr, provCurr, rate, provAmountFormatted) =>
+      `Umrechnung in Kundenwährung (${clientCurr}) zum Kurs 1 ${provCurr} = ${rate} ${clientCurr}. Gegenwert Anbieter: ${provAmountFormatted} ${provCurr}.`,
+    fxIndicativeClause: (clientCurr, clientAmountFormatted, provCurr, rate) =>
+      `Indikativer Gegenwert in Kundenwährung (${clientCurr}): ${clientAmountFormatted} ${clientCurr} (1 ${provCurr} = ${rate} ${clientCurr}).`,
+    confidentialNotesPrefix: 'Vertrauliche Hinweise',
+    confidentialNotesBanner: 'VERTRAULICHE HINWEISE (ENTSCHLÜSSELT):',
+    qrPaymentTitle: (docTitle, docNumber) =>
+      `SOFORTZAHLUNG PER QR-CODE — ${docTitle} (${docNumber})`,
+    qrPaymentDesc: (amountFormatted, curr) =>
+      `Scannen Sie diesen QR-Code mit Ihrem Smartphone, um ${amountFormatted} ${curr} direkt zu begleichen (Stripe-Karte, Mobile Money oder Überweisung).`,
+    qrTokenPrefix: 'QR-Token',
+    clientApprovalNatural: 'KUNDENFREIGABE (PRIVATPERSON)',
+    clientApprovalLegal: 'KUNDENFREIGABE (UNTERNEHMEN)',
+    signatoryPrefix: 'Unterzeichner',
+    clientSigHint: 'Datum, Unterschrift und Stempel mit dem Vermerk „Gelesen und genehmigt“',
+    providerSigHint: 'Autorisierte Unterschrift und offizieller Firmenstempel',
+    defaultSignatoryTitle: 'DIE GESCHÄFTSLEITUNG',
+  },
+};
+
+export function getInvoicePdfTranslations(lang?: Language | string | null): InvoicePdfDictionary {
+  const resolved = resolveClientPreferredLanguage(lang, 'fr');
+  return INVOICE_PDF_TRANSLATIONS[resolved];
+}
+

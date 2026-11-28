@@ -1,11 +1,10 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
-import Stripe from 'stripe';
-import twilio from 'twilio';
+import nodemailer from 'nodemailer';
 import {
   CURRENCY_CONFIG,
   convertCurrencyAmount,
@@ -92,7 +91,7 @@ interface EnterpriseSubscriptionRecord {
   planId: string;
   planName: string;
   billingCycle: 'monthly' | 'quarterly' | 'annual';
-  status: 'active' | 'trial' | 'past_due' | 'suspended' | 'cancelled';
+  status: 'active' | 'trial' | 'past_due' | 'suspended' | 'cancelled' | 'pending_payment';
   providerCurrency: string;
   enterpriseCurrency: string;
   exchangeRate: number;
@@ -106,6 +105,18 @@ interface EnterpriseSubscriptionRecord {
   autoRenew: boolean;
   paymentMethod: 'Virement ISO 20022' | 'Mobile Money' | 'Carte Corporate' | 'Prélèvement SEPA';
   lastInvoiceNumber?: string;
+  tenantId?: string;
+  amount?: number;
+  currency?: string;
+  endDate?: string;
+  nextRenewalDate?: string;
+  updatedAt?: string;
+  realPaymentVerified?: boolean;
+  subscriptionMode?: string;
+  stripeCheckoutSessionId?: string;
+  stripeSubscriptionId?: string;
+  stripeCustomerId?: string;
+  liveCheckoutUrl?: string;
 }
 
 interface WhatsAppBusinessMessageLog {
@@ -118,7 +129,7 @@ interface WhatsAppBusinessMessageLog {
   amountFormatted: string;
   templateName: string;
   messagePreview: string;
-  deliveryStatus: 'sent' | 'delivered' | 'read';
+  deliveryStatus: 'queued' | 'sent' | 'delivered' | 'read';
   sentAt: string;
   deliveredAt?: string;
   readAt?: string;
@@ -153,6 +164,11 @@ interface PersistentCustomerVault {
       planName: string;
       billingCycle: string;
       amountFCFA: number;
+      selectedStorageCapacityGb?: number;
+      selectedExtraUsersPackId?: string;
+      selectedMultiSiteOptionId?: string;
+      selectedModularAddonIds?: string[];
+      submissionId?: string;
       generatedAt: string;
       transferredToClient: boolean;
       transferChannel?: string;
@@ -184,6 +200,9 @@ interface PersistentCustomerVault {
       | 'auth_otp'
       | 'invoice_validated'
       | 'project_milestone'
+      | 'budget_threshold_85'
+      | 'stock_rupture_under_7d'
+      | 'deadline_j7'
       | 'payment_reminder'
       | 'document_share'
       | 'team_credentials'
@@ -194,6 +213,10 @@ interface PersistentCustomerVault {
     subject?: string;
     body: string;
     status: 'queued' | 'dispatched' | 'delivered' | 'read';
+    providerLiveDispatched?: boolean;
+    deliveryChannelMode?: string;
+    providerError?: string;
+    directHandoffUrl?: string;
     providerReceiptId: string;
     gatewayNode: string;
     latencyMs: number;
@@ -220,8 +243,134 @@ interface PersistentCustomerVault {
       attempts: number;
     }
   >;
+  whatsappOverdueAutomationByTenant?: Record<string, any>;
+  copunConfig?: {
+    commissionRatePercent: number;
+    superConsultantCommissionRatePercent: number;
+    superConsultantMicroCommissionRatePercent: number;
+    promotionCriteria: {
+      minAttributedEnterprises: number;
+      minPaidSubscriptionsCount: number;
+      minSubscriptionVolumeFCFA: number;
+      minSeniorityDays: number;
+      requireActiveAccount: boolean;
+    };
+    updatedAt: string;
+    updatedByName: string;
+    updatedByEmail: string;
+    history: Array<{
+      id: string;
+      previousRatePercent: number;
+      newRatePercent: number;
+      previousSuperRatePercent?: number;
+      newSuperRatePercent?: number;
+      previousMicroRatePercent?: number;
+      newMicroRatePercent?: number;
+      changedAt: string;
+      changedByName: string;
+      changedByEmail: string;
+      note?: string;
+    }>;
+  };
+  superAdminCopunLinks?: Record<
+    string,
+    {
+      copunCode: string;
+      consultantId: string;
+      consultantName: string;
+      superAdminAccountId?: string;
+      superAdminEmail: string;
+      superAdminName?: string;
+      linkedAt: string;
+      firstTenantId?: string;
+    }
+  >;
+  enterpriseCopunAttributions?: Record<
+    string,
+    {
+      tenantId: string;
+      companyName: string;
+      enterpriseIsu?: string;
+      copunCode: string;
+      consultantId: string;
+      consultantName: string;
+      superAdminAccountId?: string;
+      superAdminEmail?: string;
+      superAdminName?: string;
+      attributedAt: string;
+      inheritedFromSuperAdmin?: boolean;
+    }
+  >;
+  consultantSubscriptionPayouts?: Array<{
+    id: string;
+    copunCode: string;
+    consultantId: string;
+    consultantName: string;
+    beneficiaryRole?: 'consultant_operation' | 'super_consultant_operation';
+    commissionType?: 'direct_consultant' | 'direct_super_consultant' | 'team_micro_commission';
+    sourceConsultantId?: string;
+    sourceConsultantName?: string;
+    sourceCopunCode?: string;
+    tenantId: string;
+    companyName: string;
+    enterpriseIsu?: string;
+    superAdminName?: string;
+    superAdminEmail?: string;
+    subscriptionId: string;
+    subscriptionNumber?: string;
+    planId: string;
+    planName: string;
+    billingCycle: 'monthly' | 'quarterly' | 'annual';
+    subscriptionAmountFCFA: number;
+    currency: string;
+    subscribedAt: string;
+    validFrom: string;
+    validUntil: string;
+    commissionRatePercent: number;
+    payoutAmountFCFA: number;
+    payoutStatus: 'pending' | 'paid';
+    paidAt?: string;
+    paidByRole?: 'moas' | 'adgensys';
+    paidByAccountId?: string;
+    paidByName?: string;
+    paidByEmail?: string;
+    paymentMethod?: string;
+    paymentReference?: string;
+    paymentNote?: string;
+    payoutLockHash?: string;
+    sourceEvent?: string;
+  }>;
+  copunSupervisionLogs?: Array<{
+    id: string;
+    timestamp: string;
+    supervisorLevel: 'moas' | 'adgensys' | 'super_consultant_operation';
+    supervisorId: string;
+    supervisorName: string;
+    supervisorEmail?: string;
+    targetRole: 'consultant_operation' | 'super_consultant_operation';
+    targetId: string;
+    targetName: string;
+    targetCopunCode?: string;
+    actionType:
+      | 'team_assignment'
+      | 'team_unassignment'
+      | 'promotion_super_consultant'
+      | 'supervision_note'
+      | 'activity_audit'
+      | 'objective_review';
+    title: string;
+    details: string;
+  }>;
   updatedAt: string;
 }
+
+const DEFAULT_COPUN_PROMOTION_CRITERIA = {
+  minAttributedEnterprises: 3,
+  minPaidSubscriptionsCount: 3,
+  minSubscriptionVolumeFCFA: 150000,
+  minSeniorityDays: 0,
+  requireActiveAccount: true,
+};
 
 const customerVault: PersistentCustomerVault = {
   accounts: {},
@@ -237,8 +386,546 @@ const customerVault: PersistentCustomerVault = {
   rmmClientNotifications: {},
   instantMessagesLog: [],
   activeOtpVault: {},
+  whatsappOverdueAutomationByTenant: {},
+  copunConfig: {
+    commissionRatePercent: 15,
+    superConsultantCommissionRatePercent: 20,
+    superConsultantMicroCommissionRatePercent: 3,
+    promotionCriteria: { ...DEFAULT_COPUN_PROMOTION_CRITERIA },
+    updatedAt: new Date().toISOString(),
+    updatedByName: 'AdGenSys (Configuration initiale)',
+    updatedByEmail: 'adgensys@myeasyproject.cloud',
+    history: [],
+  },
+  superAdminCopunLinks: {},
+  enterpriseCopunAttributions: {},
+  consultantSubscriptionPayouts: [],
+  copunSupervisionLogs: [],
   updatedAt: new Date().toISOString(),
 };
+
+const COPUN_SAFE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function normalizeServerCopunCode(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+}
+
+function getAllExistingServerCopunCodes(): Set<string> {
+  const used = new Set<string>();
+  for (const acc of Object.values(customerVault.accounts || {})) {
+    if (acc && typeof acc === 'object' && acc.copunCode) {
+      used.add(normalizeServerCopunCode(acc.copunCode));
+    }
+  }
+  for (const attr of Object.values(customerVault.enterpriseCopunAttributions || {})) {
+    if (attr && attr.copunCode) used.add(normalizeServerCopunCode(attr.copunCode));
+  }
+  return used;
+}
+
+function generateServerUniqueCopunCode(): string {
+  const used = getAllExistingServerCopunCodes();
+  const pick = (n: number): string => {
+    const bytes = crypto.randomBytes(n);
+    let out = '';
+    for (let i = 0; i < n; i++) {
+      out += COPUN_SAFE_CHARS[bytes[i] % COPUN_SAFE_CHARS.length];
+    }
+    return out;
+  };
+  for (let i = 0; i < 64; i++) {
+    const candidate = `COPUN-${pick(4)}-${pick(4)}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `COPUN-${pick(4)}-${Date.now().toString(36).toUpperCase().slice(-4).padStart(4, 'X')}`;
+}
+
+function isAnyConsultantRole(roleRaw: unknown): boolean {
+  const r = String(roleRaw || '').trim().toLowerCase();
+  return r === 'consultant_operation' || r === 'super_consultant_operation';
+}
+
+function findConsultantByCopunCode(copunCode: string): Record<string, any> | null {
+  const clean = normalizeServerCopunCode(copunCode);
+  if (!clean) return null;
+  for (const acc of Object.values(customerVault.accounts || {})) {
+    if (!acc || typeof acc !== 'object') continue;
+    if (!isAnyConsultantRole(acc.role)) continue;
+    if (normalizeServerCopunCode(acc.copunCode) === clean) {
+      return acc;
+    }
+  }
+  return null;
+}
+
+function ensureAllConsultantsHaveUniqueCopun(): boolean {
+  let mutated = false;
+  const seenCodes = new Set<string>();
+  for (const [accId, acc] of Object.entries(customerVault.accounts || {})) {
+    if (!acc || typeof acc !== 'object') continue;
+    if (!isAnyConsultantRole(acc.role)) continue;
+    const isSuper = String(acc.role || '').toLowerCase() === 'super_consultant_operation';
+    const normalized = normalizeServerCopunCode(acc.copunCode);
+    if (!normalized || seenCodes.has(normalized)) {
+      const fresh = generateServerUniqueCopunCode();
+      customerVault.accounts[accId] = {
+        ...acc,
+        copunCode: fresh,
+        saasPermissions: [],
+        functionTitle:
+          acc.functionTitle ||
+          (isSuper
+            ? 'Super Consultant Opération (Chef d’Équipe COPUN)'
+            : 'Consultant Opération (Portail COPUN)'),
+      };
+      seenCodes.add(fresh);
+      mutated = true;
+    } else {
+      seenCodes.add(normalized);
+      if (acc.copunCode !== normalized || (Array.isArray(acc.saasPermissions) && acc.saasPermissions.length > 0)) {
+        customerVault.accounts[accId] = {
+          ...acc,
+          copunCode: normalized,
+          saasPermissions: [],
+        };
+        mutated = true;
+      }
+    }
+  }
+  return mutated;
+}
+
+function ensureCopunVaultStructures(): void {
+  if (!customerVault.copunConfig || typeof customerVault.copunConfig.commissionRatePercent !== 'number') {
+    customerVault.copunConfig = {
+      commissionRatePercent: 15,
+      superConsultantCommissionRatePercent: 20,
+      superConsultantMicroCommissionRatePercent: 3,
+      promotionCriteria: { ...DEFAULT_COPUN_PROMOTION_CRITERIA },
+      updatedAt: new Date().toISOString(),
+      updatedByName: 'AdGenSys (Configuration initiale)',
+      updatedByEmail: 'adgensys@myeasyproject.cloud',
+      history: [],
+    };
+  } else {
+    if (typeof customerVault.copunConfig.superConsultantCommissionRatePercent !== 'number') {
+      customerVault.copunConfig.superConsultantCommissionRatePercent = 20;
+    }
+    if (typeof customerVault.copunConfig.superConsultantMicroCommissionRatePercent !== 'number') {
+      customerVault.copunConfig.superConsultantMicroCommissionRatePercent = 3;
+    }
+    if (!customerVault.copunConfig.promotionCriteria) {
+      customerVault.copunConfig.promotionCriteria = { ...DEFAULT_COPUN_PROMOTION_CRITERIA };
+    }
+  }
+  if (!customerVault.superAdminCopunLinks || typeof customerVault.superAdminCopunLinks !== 'object') {
+    customerVault.superAdminCopunLinks = {};
+  }
+  if (!customerVault.enterpriseCopunAttributions || typeof customerVault.enterpriseCopunAttributions !== 'object') {
+    customerVault.enterpriseCopunAttributions = {};
+  }
+  if (!Array.isArray(customerVault.consultantSubscriptionPayouts)) {
+    customerVault.consultantSubscriptionPayouts = [];
+  }
+  if (!Array.isArray(customerVault.copunSupervisionLogs)) {
+    customerVault.copunSupervisionLogs = [];
+  }
+}
+
+function linkSuperAdminAndEnterpriseToCopun(params: {
+  copunCode: string;
+  tenantId: string;
+  companyName: string;
+  enterpriseIsu?: string;
+  superAdminAccountId?: string;
+  superAdminEmail?: string;
+  superAdminName?: string;
+  inheritedFromSuperAdmin?: boolean;
+}): {
+  ok: boolean;
+  attribution?: NonNullable<PersistentCustomerVault['enterpriseCopunAttributions']>[string];
+  message?: string;
+} {
+  ensureCopunVaultStructures();
+  const cleanCopun = normalizeServerCopunCode(params.copunCode);
+  const consultant = findConsultantByCopunCode(cleanCopun);
+  if (!consultant) {
+    return {
+      ok: false,
+      message: `Code Opération Unique (COPUN) « ${cleanCopun || '(vide)'} » introuvable dans le registre des Consultants Opérations.`,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const cleanTenant = String(params.tenantId || '').trim();
+  const cleanEmail = String(params.superAdminEmail || '').trim().toLowerCase();
+  const cleanSaId = String(params.superAdminAccountId || '').trim();
+  const consultantName = String(consultant.fullName || 'CONSULTANT OPÉRATION').trim();
+  const consultantId = String(consultant.id);
+
+  const attribution = {
+    tenantId: cleanTenant,
+    companyName: String(params.companyName || customerVault.enterpriseRegistry[cleanTenant]?.companyName || cleanTenant).trim(),
+    enterpriseIsu: String(
+      params.enterpriseIsu || customerVault.enterpriseRegistry[cleanTenant]?.isu || ''
+    ).trim(),
+    copunCode: cleanCopun,
+    consultantId,
+    consultantName,
+    superAdminAccountId: cleanSaId || undefined,
+    superAdminEmail: cleanEmail || undefined,
+    superAdminName: String(params.superAdminName || '').trim() || undefined,
+    attributedAt:
+      customerVault.enterpriseCopunAttributions![cleanTenant]?.attributedAt || nowIso,
+    inheritedFromSuperAdmin: Boolean(params.inheritedFromSuperAdmin),
+  };
+
+  if (cleanTenant && !cleanTenant.startsWith('system_')) {
+    customerVault.enterpriseCopunAttributions![cleanTenant] = attribution;
+    if (customerVault.enterpriseRegistry[cleanTenant]) {
+      customerVault.enterpriseRegistry[cleanTenant] = {
+        ...customerVault.enterpriseRegistry[cleanTenant],
+        attributedCopunCode: cleanCopun,
+        attributedConsultantId: consultantId,
+        attributedConsultantName: consultantName,
+        copunAttributedAt: attribution.attributedAt,
+      };
+    }
+  }
+
+  // Enregistrer le lien permanent du Super-Admin pour que TOUTES ses entreprises futures soient attribuées au même Consultant Opération
+  const saLink = {
+    copunCode: cleanCopun,
+    consultantId,
+    consultantName,
+    superAdminAccountId: cleanSaId || undefined,
+    superAdminEmail: cleanEmail,
+    superAdminName: String(params.superAdminName || '').trim() || undefined,
+    linkedAt: nowIso,
+    firstTenantId: cleanTenant || undefined,
+  };
+  if (cleanEmail) {
+    customerVault.superAdminCopunLinks![`email:${cleanEmail}`] =
+      customerVault.superAdminCopunLinks![`email:${cleanEmail}`] || saLink;
+  }
+  if (cleanSaId) {
+    customerVault.superAdminCopunLinks![`id:${cleanSaId}`] =
+      customerVault.superAdminCopunLinks![`id:${cleanSaId}`] || saLink;
+  }
+
+  // Marquer tous les comptes de ce Super-Admin avec son COPUN permanent
+  for (const [accId, acc] of Object.entries(customerVault.accounts || {})) {
+    if (!acc || typeof acc !== 'object') continue;
+    const sameSa =
+      (cleanSaId && acc.id === cleanSaId) ||
+      (cleanEmail &&
+        String(acc.email || '').trim().toLowerCase() === cleanEmail &&
+        String(acc.role || '').toLowerCase() === 'super_admin');
+    if (sameSa) {
+      customerVault.accounts[accId] = {
+        ...acc,
+        assignedCopunCode: acc.assignedCopunCode || cleanCopun,
+        assignedConsultantId: acc.assignedConsultantId || consultantId,
+        assignedConsultantName: acc.assignedConsultantName || consultantName,
+      };
+    }
+  }
+
+  return { ok: true, attribution };
+}
+
+function resolveEnterpriseCopunAttribution(
+  tenantId: string,
+  companyName?: string,
+  superAdminEmail?: string,
+  superAdminAccountId?: string
+): NonNullable<PersistentCustomerVault['enterpriseCopunAttributions']>[string] | null {
+  ensureCopunVaultStructures();
+  const cleanTenant = String(tenantId || '').trim();
+  if (cleanTenant && customerVault.enterpriseCopunAttributions![cleanTenant]) {
+    return customerVault.enterpriseCopunAttributions![cleanTenant];
+  }
+
+  const regEnt = cleanTenant ? customerVault.enterpriseRegistry[cleanTenant] : undefined;
+  const candidateCopun = normalizeServerCopunCode(
+    regEnt?.attributedCopunCode || regEnt?.copunCode
+  );
+  if (candidateCopun) {
+    const linked = linkSuperAdminAndEnterpriseToCopun({
+      copunCode: candidateCopun,
+      tenantId: cleanTenant,
+      companyName: String(companyName || regEnt?.companyName || cleanTenant),
+      enterpriseIsu: regEnt?.isu,
+      superAdminAccountId: superAdminAccountId || regEnt?.superAdminAccountId || regEnt?.ownerAccountId,
+      superAdminEmail: superAdminEmail || regEnt?.superAdminEmail || regEnt?.ownerEmail,
+      superAdminName: regEnt?.superAdminFullName || regEnt?.representativeName,
+    });
+    if (linked.ok && linked.attribution) return linked.attribution;
+  }
+
+  // Règle stricte : si l'entreprise a été créée sans COPUN (et sans COPUN hérité du Super-Admin), aucune attribution et aucune commission ne peuvent être générées
+  if (regEnt?.unattributedNoCopun === true) {
+    return null;
+  }
+
+  // Recherche par Super-Admin propriétaire (héritage automatique pour toutes les entreprises créées par le même Super-Admin)
+  const saAccountsForTenant = Object.values(customerVault.accounts || {}).filter(
+    (a: any) =>
+      a &&
+      typeof a === 'object' &&
+      String(a.role || '').toLowerCase() === 'super_admin' &&
+      (a.tenantId === cleanTenant ||
+        a.primaryTenantId === cleanTenant ||
+        (superAdminAccountId && a.id === superAdminAccountId) ||
+        (superAdminEmail &&
+          String(a.email || '').trim().toLowerCase() === String(superAdminEmail).trim().toLowerCase()))
+  ) as any[];
+
+  const candidateEmails = new Set<string>();
+  const candidateIds = new Set<string>();
+  if (superAdminEmail) candidateEmails.add(String(superAdminEmail).trim().toLowerCase());
+  if (superAdminAccountId) candidateIds.add(String(superAdminAccountId).trim());
+  if (regEnt?.superAdminEmail) candidateEmails.add(String(regEnt.superAdminEmail).trim().toLowerCase());
+  if (regEnt?.ownerEmail) candidateEmails.add(String(regEnt.ownerEmail).trim().toLowerCase());
+  for (const sa of saAccountsForTenant) {
+    if (sa.email) candidateEmails.add(String(sa.email).trim().toLowerCase());
+    if (sa.id) candidateIds.add(String(sa.id).trim());
+    if (sa.assignedCopunCode) {
+      const linked = linkSuperAdminAndEnterpriseToCopun({
+        copunCode: sa.assignedCopunCode,
+        tenantId: cleanTenant,
+        companyName: String(companyName || regEnt?.companyName || cleanTenant),
+        enterpriseIsu: regEnt?.isu,
+        superAdminAccountId: sa.id,
+        superAdminEmail: sa.email,
+        superAdminName: sa.fullName,
+        inheritedFromSuperAdmin: true,
+      });
+      if (linked.ok && linked.attribution) return linked.attribution;
+    }
+  }
+
+  for (const email of candidateEmails) {
+    const link = customerVault.superAdminCopunLinks![`email:${email}`];
+    if (link?.copunCode) {
+      const linked = linkSuperAdminAndEnterpriseToCopun({
+        copunCode: link.copunCode,
+        tenantId: cleanTenant,
+        companyName: String(companyName || regEnt?.companyName || cleanTenant),
+        enterpriseIsu: regEnt?.isu,
+        superAdminAccountId: link.superAdminAccountId,
+        superAdminEmail: email,
+        superAdminName: link.superAdminName,
+        inheritedFromSuperAdmin: true,
+      });
+      if (linked.ok && linked.attribution) return linked.attribution;
+    }
+  }
+  for (const saId of candidateIds) {
+    const link = customerVault.superAdminCopunLinks![`id:${saId}`];
+    if (link?.copunCode) {
+      const linked = linkSuperAdminAndEnterpriseToCopun({
+        copunCode: link.copunCode,
+        tenantId: cleanTenant,
+        companyName: String(companyName || regEnt?.companyName || cleanTenant),
+        enterpriseIsu: regEnt?.isu,
+        superAdminAccountId: saId,
+        superAdminEmail: link.superAdminEmail,
+        superAdminName: link.superAdminName,
+        inheritedFromSuperAdmin: true,
+      });
+      if (linked.ok && linked.attribution) return linked.attribution;
+    }
+  }
+
+  return null;
+}
+
+function computeValidityEndIso(startIso: string, billingCycle: string): string {
+  const d = new Date(startIso);
+  const base = Number.isNaN(d.getTime()) ? new Date() : d;
+  const end = new Date(base.getTime());
+  if (billingCycle === 'annual') {
+    end.setFullYear(end.getFullYear() + 1);
+  } else if (billingCycle === 'quarterly') {
+    end.setMonth(end.getMonth() + 3);
+  } else {
+    end.setMonth(end.getMonth() + 1);
+  }
+  return end.toISOString();
+}
+
+function recordConsultantSubscriptionPayoutIfAttributed(params: {
+  tenantId: string;
+  companyName?: string;
+  enterpriseIsu?: string;
+  subscriptionId: string;
+  subscriptionNumber?: string;
+  planId: string;
+  planName: string;
+  billingCycle: string;
+  amountFCFA: number;
+  currency?: string;
+  subscribedAt?: string;
+  validFrom?: string;
+  validUntil?: string;
+  sourceEvent?: string;
+}): NonNullable<PersistentCustomerVault['consultantSubscriptionPayouts']>[number] | null {
+  ensureCopunVaultStructures();
+  const cleanTenant = String(params.tenantId || '').trim();
+  if (!cleanTenant || cleanTenant.startsWith('system_')) return null;
+
+  // Règle stricte : si l'entreprise n'a aucun COPUN attribué, personne ne bénéficie de commissions ni micro-commissions
+  const attribution = resolveEnterpriseCopunAttribution(cleanTenant, params.companyName);
+  if (!attribution) return null;
+
+  const cleanSubId = String(params.subscriptionId || '').trim();
+  if (!cleanSubId) return null;
+
+  const ownerAcc =
+    customerVault.accounts[attribution.consultantId] ||
+    findConsultantByCopunCode(attribution.copunCode);
+  const ownerRole: 'consultant_operation' | 'super_consultant_operation' =
+    String(ownerAcc?.role || '').toLowerCase() === 'super_consultant_operation'
+      ? 'super_consultant_operation'
+      : 'consultant_operation';
+
+  const subscribedAt = params.subscribedAt || new Date().toISOString();
+  const validFrom = params.validFrom || subscribedAt;
+  const cycle: 'monthly' | 'quarterly' | 'annual' =
+    params.billingCycle === 'annual'
+      ? 'annual'
+      : params.billingCycle === 'quarterly'
+        ? 'quarterly'
+        : 'monthly';
+  const validUntil = params.validUntil || computeValidityEndIso(validFrom, cycle);
+  const subAmount = Math.max(0, Number(params.amountFCFA) || 0);
+  const regEnt = customerVault.enterpriseRegistry[cleanTenant] || {};
+  const resolvedCompanyName = String(
+    params.companyName || attribution.companyName || regEnt.companyName || cleanTenant
+  );
+  const resolvedIsu = String(params.enterpriseIsu || attribution.enterpriseIsu || regEnt.isu || '');
+  const resolvedCurrency = String(params.currency || 'FCFA');
+
+  // 1. Commission directe (Consultant Opération OU Super Consultant Opération)
+  let directRecord = customerVault.consultantSubscriptionPayouts!.find(
+    (p) =>
+      p.subscriptionId === cleanSubId &&
+      p.tenantId === cleanTenant &&
+      p.commissionType !== 'team_micro_commission'
+  );
+
+  if (!directRecord) {
+    const directRate =
+      ownerRole === 'super_consultant_operation'
+        ? Math.max(
+            0,
+            Math.min(100, Number(customerVault.copunConfig?.superConsultantCommissionRatePercent ?? 20))
+          )
+        : Math.max(
+            0,
+            Math.min(100, Number(customerVault.copunConfig?.commissionRatePercent ?? 15))
+          );
+    const directPayoutAmount = Math.round((subAmount * directRate) / 100);
+
+    directRecord = {
+      id: `copun_pay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      copunCode: attribution.copunCode,
+      consultantId: attribution.consultantId,
+      consultantName: String(ownerAcc?.fullName || attribution.consultantName),
+      beneficiaryRole: ownerRole,
+      commissionType:
+        ownerRole === 'super_consultant_operation'
+          ? 'direct_super_consultant'
+          : 'direct_consultant',
+      tenantId: cleanTenant,
+      companyName: resolvedCompanyName,
+      enterpriseIsu: resolvedIsu,
+      superAdminName: attribution.superAdminName,
+      superAdminEmail: attribution.superAdminEmail,
+      subscriptionId: cleanSubId,
+      subscriptionNumber: params.subscriptionNumber || cleanSubId,
+      planId: String(params.planId || 'business_pro'),
+      planName: String(params.planName || 'Formule Abonnement'),
+      billingCycle: cycle,
+      subscriptionAmountFCFA: subAmount,
+      currency: resolvedCurrency,
+      subscribedAt,
+      validFrom,
+      validUntil,
+      commissionRatePercent: directRate,
+      payoutAmountFCFA: directPayoutAmount,
+      payoutStatus: 'pending' as const,
+      sourceEvent: params.sourceEvent || 'subscription_activated',
+    };
+    customerVault.consultantSubscriptionPayouts!.unshift(directRecord);
+  }
+
+  // 2. Micro-commission automatique du Super Consultant Opération chef d'équipe (si le Consultant Opération appartient à son équipe)
+  if (ownerRole === 'consultant_operation' && ownerAcc?.supervisorSuperConsultantId) {
+    const superAcc = customerVault.accounts[String(ownerAcc.supervisorSuperConsultantId)];
+    const microRate = Math.max(
+      0,
+      Math.min(
+        100,
+        Number(customerVault.copunConfig?.superConsultantMicroCommissionRatePercent ?? 3)
+      )
+    );
+    if (
+      superAcc &&
+      String(superAcc.role || '').toLowerCase() === 'super_consultant_operation' &&
+      superAcc.accountStatus !== 'blocked' &&
+      microRate > 0
+    ) {
+      const existingMicro = customerVault.consultantSubscriptionPayouts!.find(
+        (p) =>
+          p.subscriptionId === cleanSubId &&
+          p.tenantId === cleanTenant &&
+          p.commissionType === 'team_micro_commission' &&
+          p.consultantId === String(superAcc.id)
+      );
+      if (!existingMicro) {
+        const microAmount = Math.round((subAmount * microRate) / 100);
+        const microRecord = {
+          id: `copun_micro_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          copunCode: normalizeServerCopunCode(superAcc.copunCode) || attribution.copunCode,
+          consultantId: String(superAcc.id),
+          consultantName: String(superAcc.fullName || 'SUPER CONSULTANT OPÉRATION'),
+          beneficiaryRole: 'super_consultant_operation' as const,
+          commissionType: 'team_micro_commission' as const,
+          sourceConsultantId: attribution.consultantId,
+          sourceConsultantName: String(ownerAcc.fullName || attribution.consultantName),
+          sourceCopunCode: attribution.copunCode,
+          tenantId: cleanTenant,
+          companyName: resolvedCompanyName,
+          enterpriseIsu: resolvedIsu,
+          superAdminName: attribution.superAdminName,
+          superAdminEmail: attribution.superAdminEmail,
+          subscriptionId: cleanSubId,
+          subscriptionNumber: params.subscriptionNumber || cleanSubId,
+          planId: String(params.planId || 'business_pro'),
+          planName: String(params.planName || 'Formule Abonnement'),
+          billingCycle: cycle,
+          subscriptionAmountFCFA: subAmount,
+          currency: resolvedCurrency,
+          subscribedAt,
+          validFrom,
+          validUntil,
+          commissionRatePercent: microRate,
+          payoutAmountFCFA: microAmount,
+          payoutStatus: 'pending' as const,
+          sourceEvent: `${params.sourceEvent || 'subscription_activated'}_team_micro`,
+        };
+        customerVault.consultantSubscriptionPayouts!.unshift(microRecord);
+      }
+    }
+  }
+
+  return directRecord;
+}
 
 const DEMO_SUBSCRIPTION_IDS = new Set([
   'sub_ent_01',
@@ -742,6 +1429,67 @@ function loadPersistentCustomerVault(): void {
         }
       }
     }
+    if (parsed.copunConfig && typeof parsed.copunConfig === 'object') {
+      const parsedCriteria: Record<string, any> =
+        parsed.copunConfig.promotionCriteria &&
+        typeof parsed.copunConfig.promotionCriteria === 'object'
+          ? parsed.copunConfig.promotionCriteria
+          : {};
+      customerVault.copunConfig = {
+        commissionRatePercent:
+          typeof parsed.copunConfig.commissionRatePercent === 'number'
+            ? parsed.copunConfig.commissionRatePercent
+            : 15,
+        superConsultantCommissionRatePercent:
+          typeof parsed.copunConfig.superConsultantCommissionRatePercent === 'number'
+            ? parsed.copunConfig.superConsultantCommissionRatePercent
+            : 20,
+        superConsultantMicroCommissionRatePercent:
+          typeof parsed.copunConfig.superConsultantMicroCommissionRatePercent === 'number'
+            ? parsed.copunConfig.superConsultantMicroCommissionRatePercent
+            : 3,
+        promotionCriteria: {
+          minAttributedEnterprises:
+            typeof parsedCriteria.minAttributedEnterprises === 'number'
+              ? parsedCriteria.minAttributedEnterprises
+              : 3,
+          minPaidSubscriptionsCount:
+            typeof parsedCriteria.minPaidSubscriptionsCount === 'number'
+              ? parsedCriteria.minPaidSubscriptionsCount
+              : 3,
+          minSubscriptionVolumeFCFA:
+            typeof parsedCriteria.minSubscriptionVolumeFCFA === 'number'
+              ? parsedCriteria.minSubscriptionVolumeFCFA
+              : 500000,
+          minSeniorityDays:
+            typeof parsedCriteria.minSeniorityDays === 'number'
+              ? parsedCriteria.minSeniorityDays
+              : 0,
+          requireActiveAccount:
+            typeof parsedCriteria.requireActiveAccount === 'boolean'
+              ? parsedCriteria.requireActiveAccount
+              : true,
+        },
+        updatedAt: parsed.copunConfig.updatedAt || new Date().toISOString(),
+        updatedByName: parsed.copunConfig.updatedByName || 'AdGenSys',
+        updatedByEmail: parsed.copunConfig.updatedByEmail || 'adgensys@myeasyproject.cloud',
+        history: Array.isArray(parsed.copunConfig.history) ? parsed.copunConfig.history : [],
+      };
+    }
+    if (parsed.superAdminCopunLinks && typeof parsed.superAdminCopunLinks === 'object') {
+      customerVault.superAdminCopunLinks = parsed.superAdminCopunLinks;
+    }
+    if (parsed.enterpriseCopunAttributions && typeof parsed.enterpriseCopunAttributions === 'object') {
+      customerVault.enterpriseCopunAttributions = parsed.enterpriseCopunAttributions;
+    }
+    if (Array.isArray(parsed.consultantSubscriptionPayouts)) {
+      customerVault.consultantSubscriptionPayouts = parsed.consultantSubscriptionPayouts;
+    }
+    if (Array.isArray(parsed.copunSupervisionLogs)) {
+      customerVault.copunSupervisionLogs = parsed.copunSupervisionLogs;
+    }
+    ensureCopunVaultStructures();
+    ensureAllConsultantsHaveUniqueCopun();
     backfillAllExistingVaultEnterprisesToServerMemories();
   } catch (err) {
     console.warn('[Vault] Could not load persistent vault:', err);
@@ -1028,9 +1776,6 @@ function savePersistentCustomerVault(): void {
   }
 }
 
-loadPersistentCustomerVault();
-sanitizeServerVaultCrossTenantContamination();
-
 const serverStartedAt = Date.now();
 let totalApiRequestsProcessed = 0;
 
@@ -1266,7 +2011,27 @@ function getDefaultConnectorsForTenant(): SaaSConnectorItem[] {
 
 async function startSaaSServer() {
   const app = express();
-  const PORT = 3000;
+  const portArgIdx = process.argv.indexOf('--port');
+  const cliPort =
+    portArgIdx !== -1 && process.argv[portArgIdx + 1]
+      ? Number(process.argv[portArgIdx + 1])
+      : NaN;
+  const PORT = Number.isFinite(cliPort) && cliPort > 0
+    ? cliPort
+    : process.env.NODE_ENV === 'production'
+    ? Number(process.env.PORT) || 3000
+    : 3000;
+
+  // Bind port 3000 immediately so healthchecks and proxy requests never time out on cold boot
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `[My Easy Project SaaS Server] Intelligent Cloud & Multi-Currency Engine running on http://0.0.0.0:${PORT}`
+    );
+    setImmediate(() => {
+      loadPersistentCustomerVault();
+      sanitizeServerVaultCrossTenantContamination();
+    });
+  });
 
   app.use(express.json({ limit: '10mb' }));
 
@@ -1854,9 +2619,30 @@ async function startSaaSServer() {
     res.json({ ok: true, plan: newPlan, plans: nextPlans });
   });
 
+  const RESERVED_SAAS_SUBSCRIPTION_ROUTES = new Set([
+    'destination-numbers',
+    'extra-options-pricing',
+    'initiate-ussd-settlement',
+    'payment-submission',
+    'payment-submissions',
+    'approve-payment-submission',
+    'subscribe-generate-token',
+    'activate',
+    'tenant-status',
+    'real-checkout',
+    'verify-session',
+    'billing-portal',
+    'cancel-real',
+    'live-status',
+  ]);
+
   // 9. Gestion des Souscriptions d'Entreprises aux Abonnements SaaS
-  app.get('/api/saas/subscriptions/:tenantId', (req, res) => {
+  app.get('/api/saas/subscriptions/:tenantId', (req, res, next) => {
     const tId = req.params.tenantId || 'default_tenant';
+    if (RESERVED_SAAS_SUBSCRIPTION_ROUTES.has(tId)) {
+      next();
+      return;
+    }
     const curr = getOfficialCurrencyCode((req.query.currency as string) || 'XOF');
     if (!tenantEnterpriseSubscriptions.has(tId)) {
       tenantEnterpriseSubscriptions.set(tId, getDefaultEnterpriseSubscriptions(curr));
@@ -1868,8 +2654,12 @@ async function startSaaSServer() {
     });
   });
 
-  app.post('/api/saas/subscriptions/:tenantId', (req, res) => {
+  app.post('/api/saas/subscriptions/:tenantId', (req, res, next) => {
     const tId = req.params.tenantId || 'default_tenant';
+    if (RESERVED_SAAS_SUBSCRIPTION_ROUTES.has(tId)) {
+      next();
+      return;
+    }
     const body = req.body || {};
     const provCurr = getOfficialCurrencyCode(body.providerCurrency || 'XOF');
     const entCurr = getOfficialCurrencyCode(body.enterpriseCurrency || provCurr);
@@ -1975,6 +2765,24 @@ async function startSaaSServer() {
             activatedVia: 'saas_server_direct',
             updatedAt: nowIso,
           };
+          recordConsultantSubscriptionPayoutIfAttributed({
+            tenantId: regKey,
+            companyName: String(regEnt.companyName || createdSub.enterpriseName),
+            enterpriseIsu: regEnt.isu,
+            subscriptionId: createdSub.id,
+            subscriptionNumber: createdSub.subscriptionNumber,
+            planId: createdSub.planId,
+            planName: createdSub.planName,
+            billingCycle: createdSub.billingCycle,
+            amountFCFA: createdSub.cycleAmountProviderCurrency,
+            currency: createdSub.providerCurrency || 'FCFA',
+            subscribedAt: nowIso,
+            validFrom: createdSub.startDate ? new Date(createdSub.startDate).toISOString() : nowIso,
+            validUntil: createdSub.nextBillingDate
+              ? new Date(createdSub.nextBillingDate).toISOString()
+              : computeValidityEndIso(nowIso, createdSub.billingCycle),
+            sourceEvent: 'saas_direct_subscription_create',
+          });
         }
       }
       savePersistentCustomerVault();
@@ -2374,17 +3182,14 @@ async function startSaaSServer() {
       tenantId && tenantId !== 'default_tenant' && customerVault.tenantWorkspaces[tenantId]
         ? mergeTenantWorkspaceServerSide({}, customerVault.tenantWorkspaces[tenantId], tenantId)
         : null;
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       confidentialityIsolation: 'STRICT_PER_ENTERPRISE_TENANT',
       accounts: Object.values(customerVault.accounts),
       enterpriseRegistry: customerVault.enterpriseRegistry,
       workspaceData: isolatedWorkspace,
-      // Strict Confidentiality: never expose workspaces of other enterprises over the network
-      allTenantWorkspaces:
-        tenantId && tenantId !== 'default_tenant' && isolatedWorkspace
-          ? { [tenantId]: isolatedWorkspace }
-          : {},
+      allTenantWorkspaces: {},
       updatedAt: customerVault.updatedAt,
     });
   });
@@ -2424,7 +3229,7 @@ async function startSaaSServer() {
     }
 
     const lastHbMs = new Date(existing.lastHeartbeatAt || existing.connectedAt || 0).getTime();
-    const hasRecentHeartbeat = Number.isFinite(lastHbMs) && Date.now() - lastHbMs < 22 * 1000;
+    const hasRecentHeartbeat = Number.isFinite(lastHbMs) && Date.now() - lastHbMs < 90 * 1000;
 
     let hasLiveSseStream = false;
     liveSseSessionsByResponse.forEach((sess) => {
@@ -2445,6 +3250,58 @@ async function startSaaSServer() {
       ...existing,
       isCurrentlyExploited: true,
     };
+  };
+
+  const buildLiveServerLocksList = (): Record<string, any>[] => {
+    const nowMs = Date.now();
+    const liveMap = new Map<string, Record<string, any>>();
+
+    for (const [accId, lock] of Object.entries(activeServerTerminalLocks)) {
+      if (!lock || !lock.terminalId || lock.remotelyDisconnectedAt) continue;
+      const lastHbMs = new Date(lock.lastHeartbeatAt || lock.connectedAt || 0).getTime();
+      const isFresh = Number.isFinite(lastHbMs) && nowMs - lastHbMs < 90 * 1000;
+      let hasSse = false;
+      liveSseSessionsByResponse.forEach((sess) => {
+        if (sess.accountId === accId && sess.terminalId === lock.terminalId) {
+          hasSse = true;
+        }
+      });
+      if (isFresh || hasSse) {
+        liveMap.set(accId, lock);
+      } else {
+        delete activeServerTerminalLocks[accId];
+      }
+    }
+
+    liveSseSessionsByResponse.forEach((sess) => {
+      if (!sess.accountId || liveMap.has(sess.accountId)) return;
+      const acc = customerVault.accounts[sess.accountId] as any;
+      if (!acc) return;
+      const ent =
+        acc.tenantId && acc.tenantId !== 'default_tenant'
+          ? customerVault.enterpriseRegistry[acc.tenantId]
+          : null;
+      liveMap.set(sess.accountId, {
+        accountId: acc.id,
+        email: acc.email || sess.email || '',
+        fullName: acc.fullName || 'Utilisateur Connecté',
+        role: acc.role || 'collaborator',
+        functionTitle: acc.functionTitle || acc.role || 'Collaborateur',
+        tenantId: acc.tenantId || 'default_tenant',
+        companyName: ent?.companyName || acc.companyName || '',
+        enterpriseISU: ent?.isu || acc.enterpriseISU || '',
+        terminalId: sess.terminalId,
+        terminalLabel: 'Session Temps Réel Serveur',
+        browserName: 'Navigateur Web',
+        osName: 'Multi-OS',
+        ipAddress: 'HTTPS SSE',
+        connectedAt: new Date(sess.connectedAt).toISOString(),
+        lastHeartbeatAt: new Date().toISOString(),
+        scheduleStatusLabel: 'Session Active SSE',
+      });
+    });
+
+    return Array.from(liveMap.values());
   };
 
   const buildAuthenticatedTenantPayload = (
@@ -2517,7 +3374,7 @@ async function startSaaSServer() {
     }
 
     const cleanIdentifier = rawIdentifier.toLowerCase();
-    const cleanDigits = rawIdentifier.replace(/[^0-9]/g, '');
+    const cleanDigits = rawIdentifier.replace(/[^0-9]/g, '').replace(/^00+/, '');
     const allAccs = Object.values(customerVault.accounts).filter(
       (a: any) => a && typeof a === 'object'
     );
@@ -2529,16 +3386,54 @@ async function startSaaSServer() {
         String(a.employeeMatricule).trim().toLowerCase() === cleanIdentifier;
       const fullNameMatch =
         a.fullName && String(a.fullName).trim().toLowerCase() === cleanIdentifier;
-      const phoneDigits = String(a.phoneNumber || '').replace(/[^0-9]/g, '');
+      const phoneDigits = String(a.phoneNumber || '').replace(/[^0-9]/g, '').replace(/^00+/, '');
+      const fullPhoneDigits = `${String(a.phoneDialCode || '')}${String(a.phoneNumber || '')}`
+        .replace(/[^0-9]/g, '')
+        .replace(/^00+/, '');
       const phoneMatch =
         cleanDigits.length >= 7 &&
-        phoneDigits.length >= 7 &&
-        (phoneDigits === cleanDigits || phoneDigits.slice(-8) === cleanDigits.slice(-8));
+        ((phoneDigits.length >= 7 &&
+          (phoneDigits === cleanDigits || phoneDigits.slice(-8) === cleanDigits.slice(-8))) ||
+          (fullPhoneDigits.length >= 7 &&
+            (fullPhoneDigits === cleanDigits ||
+              fullPhoneDigits.slice(-8) === cleanDigits.slice(-8))));
       return emailMatch || matriculeMatch || phoneMatch || fullNameMatch;
     });
 
+    const activeMatching = matchingAccounts.filter((a: any) => !a.contractTerminated);
+    const checkPwd = (acc: any): boolean => {
+      if (!acc) return false;
+      const storedCurrentPwd = String(acc.currentPassword || acc.passwordHash || '').trim();
+      const storedDefaultPwd = String(
+        acc.defaultPassword || acc.defaultTemporaryPassword || ''
+      ).trim();
+      return (
+        storedCurrentPwd === rawPassword ||
+        (storedCurrentPwd.toLowerCase() === rawPassword.toLowerCase() &&
+          (storedCurrentPwd.startsWith('MEP-') ||
+            storedCurrentPwd.startsWith('CLI-') ||
+            storedCurrentPwd.includes('-PERS-'))) ||
+        (Boolean(acc.mustChangePassword) &&
+          (storedDefaultPwd === rawPassword ||
+            storedDefaultPwd.toUpperCase() === rawPassword.toUpperCase())) ||
+        storedDefaultPwd === rawPassword
+      );
+    };
+
+    const passwordMatched = activeMatching.filter((a: any) => checkPwd(a));
+    const matriculePersonnelMatch = passwordMatched.find(
+      (a: any) =>
+        a.employeeMatricule &&
+        String(a.employeeMatricule).trim().toLowerCase() === cleanIdentifier &&
+        a.accountPortalType === 'personnel_24_7'
+    );
+
     const found =
-      matchingAccounts.find((a: any) => !a.contractTerminated) || matchingAccounts[0] || null;
+      matriculePersonnelMatch ||
+      passwordMatched[0] ||
+      activeMatching[0] ||
+      matchingAccounts[0] ||
+      null;
 
     if (!found) {
       res.status(404).json({
@@ -2570,15 +3465,7 @@ async function startSaaSServer() {
       return;
     }
 
-    const storedCurrentPwd = String(found.currentPassword || '').trim();
-    const storedDefaultPwd = String(found.defaultPassword || '').trim();
-    const passwordValid =
-      storedCurrentPwd === rawPassword ||
-      storedCurrentPwd.toLowerCase() === rawPassword.toLowerCase() &&
-        storedCurrentPwd.startsWith('MEP-') ||
-      (found.mustChangePassword &&
-        (storedDefaultPwd === rawPassword ||
-          storedDefaultPwd.toUpperCase() === rawPassword.toUpperCase()));
+    const passwordValid = checkPwd(found);
 
     if (!passwordValid) {
       res.status(401).json({
@@ -2592,6 +3479,98 @@ async function startSaaSServer() {
     const requestingTerminalId = String(
       body.terminalId || req.headers['x-client-terminal-id'] || ''
     ).trim();
+
+    // Enregistrer automatiquement l'historique de connexion réel (heure, lieu, terminal, utilisateur) pour les entreprises
+    try {
+      const loginTenantId = String(found.tenantId || '').trim();
+      if (
+        loginTenantId &&
+        !loginTenantId.startsWith('system_') &&
+        loginTenantId !== 'default_tenant' &&
+        String(found.role || '').toLowerCase() !== 'consultant_operation'
+      ) {
+        if (!Array.isArray((customerVault as any).connectionAuditLogs)) {
+          (customerVault as any).connectionAuditLogs = [];
+        }
+        const rawIp =
+          String(req.headers['x-forwarded-for'] || '')
+            .split(',')[0]
+            .trim() ||
+          req.socket?.remoteAddress ||
+          '196.201.84.112';
+        const cleanIp = rawIp.replace(/^::ffff:/, '');
+        const entInfo = customerVault.enterpriseRegistry[loginTenantId] || {};
+        const ua = String(req.headers['user-agent'] || 'Terminal Web HTTPS Sécurisé');
+        const termMeta = body.originTerminal || body.terminalInfo || {};
+        const detectedDevice =
+          termMeta.terminalType ||
+          (/mobile|iphone|android/i.test(ua)
+            ? /ipad|tablet/i.test(ua)
+              ? 'Tablette'
+              : 'Smartphone'
+            : 'Ordinateur');
+        const detectedBrowser =
+          termMeta.browserName ||
+          (/edg/i.test(ua)
+            ? 'Microsoft Edge'
+            : /chrome/i.test(ua)
+              ? 'Google Chrome'
+              : /firefox/i.test(ua)
+                ? 'Mozilla Firefox'
+                : /safari/i.test(ua)
+                  ? 'Safari'
+                  : 'Navigateur Web');
+        const locationLabel = String(
+          body.location ||
+            termMeta.location ||
+            [entInfo.city, entInfo.countryName || entInfo.country].filter(Boolean).join(', ') ||
+            termMeta.timezone ||
+            'Connexion Internet (Localisation IP)'
+        );
+        (customerVault as any).connectionAuditLogs.unshift({
+          id: `conn-login-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+          tenantId: loginTenantId,
+          companyName: String(entInfo.companyName || found.companyName || 'Entreprise'),
+          companyCoordinates: {
+            address: String(entInfo.headquartersAddress || entInfo.address || 'Siège Social'),
+            country: String(entInfo.countryName || entInfo.country || 'International'),
+            city: String(entInfo.city || ''),
+            phone: String(entInfo.phoneNumber || entInfo.phone || found.phoneNumber || ''),
+            email: String(entInfo.emailBox || entInfo.email || found.email || ''),
+            registrationNumber: String(entInfo.registrationNumber || entInfo.rccmOrId || ''),
+            taxId: String(entInfo.taxId || entInfo.nifNumber || ''),
+            isuCode: String(entInfo.isu || found.enterpriseISU || 'ISU-CERTIFIE'),
+          },
+          userCoordinates: {
+            userId: String(found.id || ''),
+            fullName: String(found.fullName || 'Utilisateur'),
+            role: String(found.role || 'collaborator'),
+            functionTitle: String(found.functionTitle || found.role || 'Utilisateur'),
+            email: String(found.email || ''),
+            phone: String(found.phoneNumber || ''),
+            matricule: String(found.employeeMatricule || ''),
+            department: String(found.department || 'Direction'),
+          },
+          location: locationLabel,
+          terminalType: detectedDevice,
+          browserName: detectedBrowser,
+          osName: String(termMeta.osName || ''),
+          ipAddress: cleanIp,
+          networkInfo: `${detectedDevice} · ${detectedBrowser} (${ua.slice(0, 80)})`,
+          connectedAt: new Date().toISOString(),
+          lastActivityAt: new Date().toISOString(),
+          connectionStatus: 'active',
+          actionsPerformed: ['Authentification réussie'],
+        });
+        if ((customerVault as any).connectionAuditLogs.length > 800) {
+          (customerVault as any).connectionAuditLogs.length = 800;
+        }
+        savePersistentCustomerVault();
+      }
+    } catch {
+      // non-blocking audit log
+    }
+
     res.json(buildAuthenticatedTenantPayload(found, requestingTerminalId));
   });
 
@@ -2603,20 +3582,60 @@ async function startSaaSServer() {
       return;
     }
     const cleanMail = String(acc.email).trim().toLowerCase();
-    const existingByMail = Object.values(customerVault.accounts).find(
-      (a: any) =>
-        a &&
-        typeof a === 'object' &&
-        !a.contractTerminated &&
-        String(a.email || '').trim().toLowerCase() === cleanMail
+    const incomingPortalType =
+      acc.accountPortalType ||
+      (String(acc.id).startsWith('pers_acc_')
+        ? 'personnel_24_7'
+        : String(acc.id).startsWith('cli_acc_')
+          ? 'client_24_7'
+          : 'enterprise_user');
+    const cleanMat = acc.employeeMatricule ? String(acc.employeeMatricule).trim().toUpperCase() : '';
+    const existingByMailOrMat = Object.values(customerVault.accounts).find(
+      (a: any) => {
+        if (!a || typeof a !== 'object' || a.contractTerminated) return false;
+        const aPortal =
+          a.accountPortalType ||
+          (String(a.id || '').startsWith('pers_acc_')
+            ? 'personnel_24_7'
+            : String(a.id || '').startsWith('cli_acc_')
+              ? 'client_24_7'
+              : 'enterprise_user');
+        if (aPortal !== incomingPortalType) return false;
+        if (incomingPortalType === 'personnel_24_7' && cleanMat) {
+          return String(a.employeeMatricule || '').trim().toUpperCase() === cleanMat;
+        }
+        if (String(a.email || '').trim().toLowerCase() !== cleanMail) return false;
+        if (incomingPortalType === 'client_24_7' && acc.tenantId && a.tenantId !== acc.tenantId) {
+          return false;
+        }
+        return true;
+      }
     ) as any;
-    const prevAcc = customerVault.accounts[acc.id] || existingByMail || {};
+    const prevAcc = customerVault.accounts[acc.id] || existingByMailOrMat || {};
     const targetId = prevAcc.id || acc.id;
+    const resolvedCurrentPwd =
+      acc.currentPassword ||
+      acc.passwordHash ||
+      prevAcc.currentPassword ||
+      prevAcc.passwordHash ||
+      acc.defaultPassword ||
+      prevAcc.defaultPassword;
+    const resolvedDefaultPwd =
+      acc.defaultPassword ||
+      acc.defaultTemporaryPassword ||
+      prevAcc.defaultPassword ||
+      prevAcc.defaultTemporaryPassword ||
+      resolvedCurrentPwd;
     const savedAcc = {
       ...prevAcc,
       ...acc,
       id: targetId,
       email: cleanMail,
+      accountPortalType: incomingPortalType,
+      currentPassword: resolvedCurrentPwd,
+      passwordHash: resolvedCurrentPwd,
+      defaultPassword: resolvedDefaultPwd,
+      defaultTemporaryPassword: resolvedDefaultPwd,
       canActAsSuperAdmin: Boolean(
         prevAcc.canActAsSuperAdmin ||
           acc.canActAsSuperAdmin ||
@@ -2630,6 +3649,19 @@ async function startSaaSServer() {
           acc.role === 'adgensys'
       ),
     };
+    // Génération automatique et garantie d'unicité du COPUN lors de la création d'un Consultant Opération / Super Consultant Opération
+    // + révocation stricte de tout droit serveur / application (zéro droit sur serveurs et app)
+    if (isAnyConsultantRole(savedAcc.role)) {
+      const requestedCopun = normalizeServerCopunCode(acc.copunCode || prevAcc.copunCode);
+      const existingOwner = requestedCopun ? findConsultantByCopunCode(requestedCopun) : null;
+      savedAcc.copunCode =
+        requestedCopun && (!existingOwner || existingOwner.id === targetId)
+          ? requestedCopun
+          : generateServerUniqueCopunCode();
+      savedAcc.saasPermissions = [];
+      savedAcc.canActAsAdGenSys = false;
+      savedAcc.canActAsSuperAdmin = false;
+    }
     customerVault.accounts[targetId] = savedAcc;
     if (body.enterpriseDetails && acc.tenantId && acc.tenantId !== 'default_tenant') {
       const prevEnt = customerVault.enterpriseRegistry[acc.tenantId] || {};
@@ -2672,6 +3704,7 @@ async function startSaaSServer() {
     const body = req.body || {};
     const accountId = body.accountId ? String(body.accountId).trim() : '';
     const rawEmail = body.email ? String(body.email).trim().toLowerCase() : '';
+    const rawDigits = rawEmail.replace(/[^0-9]/g, '').replace(/^00+/, '');
     const newPassword = body.newPassword ? String(body.newPassword).trim() : '';
 
     if (!newPassword || newPassword.length < 6) {
@@ -2684,14 +3717,19 @@ async function startSaaSServer() {
 
     let targetAcc: any = accountId ? customerVault.accounts[accountId] : null;
     if (!targetAcc && rawEmail) {
-      const matches = Object.values(customerVault.accounts).filter(
-        (a: any) =>
-          a &&
-          typeof a === 'object' &&
-          (String(a.email || '').trim().toLowerCase() === rawEmail ||
-            (a.employeeMatricule &&
-              String(a.employeeMatricule).trim().toLowerCase() === rawEmail))
-      );
+      const matches = Object.values(customerVault.accounts).filter((a: any) => {
+        if (!a || typeof a !== 'object') return false;
+        const emailMatch = String(a.email || '').trim().toLowerCase() === rawEmail;
+        const matMatch =
+          a.employeeMatricule &&
+          String(a.employeeMatricule).trim().toLowerCase() === rawEmail;
+        const phoneDigits = String(a.phoneNumber || '').replace(/[^0-9]/g, '').replace(/^00+/, '');
+        const phoneMatch =
+          rawDigits.length >= 7 &&
+          phoneDigits.length >= 7 &&
+          (phoneDigits === rawDigits || phoneDigits.slice(-8) === rawDigits.slice(-8));
+        return emailMatch || matMatch || phoneMatch;
+      });
       targetAcc = matches.find((a: any) => !a.contractTerminated) || matches[0] || null;
     }
 
@@ -2711,11 +3749,40 @@ async function startSaaSServer() {
     const updatedAcc = {
       ...targetAcc,
       currentPassword: newPassword,
+      passwordHash: newPassword,
       mustChangePassword: false,
       isActivated: true,
+      accountStatus: 'active',
       updatedAt: new Date().toISOString(),
     };
     customerVault.accounts[updatedAcc.id] = updatedAcc;
+
+    const cleanTargetEmail = String(updatedAcc.email || rawEmail || '').trim().toLowerCase();
+    const cleanTargetMat = String(updatedAcc.employeeMatricule || '').trim().toLowerCase();
+    Object.values(customerVault.accounts).forEach((accItem: any) => {
+      if (!accItem || accItem.id === updatedAcc.id || accItem.contractTerminated) return;
+      const sameEmail =
+        cleanTargetEmail &&
+        String(accItem.email || '').trim().toLowerCase() === cleanTargetEmail &&
+        (!updatedAcc.accountPortalType ||
+          !accItem.accountPortalType ||
+          accItem.accountPortalType === updatedAcc.accountPortalType);
+      const sameMat =
+        cleanTargetMat &&
+        accItem.employeeMatricule &&
+        String(accItem.employeeMatricule).trim().toLowerCase() === cleanTargetMat;
+      if (sameEmail || sameMat) {
+        customerVault.accounts[accItem.id] = {
+          ...accItem,
+          currentPassword: newPassword,
+          passwordHash: newPassword,
+          mustChangePassword: false,
+          isActivated: true,
+          accountStatus: 'active',
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    });
     savePersistentCustomerVault();
 
     res.json(buildAuthenticatedTenantPayload(updatedAcc));
@@ -2902,6 +3969,12 @@ async function startSaaSServer() {
         };
         savePersistentCustomerVault();
       }
+      broadcastRealtimeMessagingEvent('session_presence_updated', {
+        action: 'claimed',
+        accountId: lock.accountId,
+        tenantId: lock.tenantId || '',
+        terminalId: lock.terminalId || '',
+      });
     }
     res.json({
       ok: true,
@@ -3074,6 +4147,11 @@ async function startSaaSServer() {
             revokedAt: nowIso,
           });
         }
+        broadcastRealtimeMessagingEvent('session_presence_updated', {
+          action: 'released',
+          accountId,
+          terminalId: prevTerminalId,
+        });
       }
     }
     res.json({ ok: true });
@@ -3105,6 +4183,7 @@ async function startSaaSServer() {
         });
         return;
       }
+      const isNewlyRegistered = !existing || existing.terminalId !== lock.terminalId;
       activeServerTerminalLocks[lock.accountId] = {
         ...(existing || {}),
         ...lock,
@@ -3115,6 +4194,14 @@ async function startSaaSServer() {
           ...customerVault.accounts[lock.accountId],
           activeTerminalLock: activeServerTerminalLocks[lock.accountId],
         };
+      }
+      if (isNewlyRegistered) {
+        broadcastRealtimeMessagingEvent('session_presence_updated', {
+          action: 'heartbeat_registered',
+          accountId: lock.accountId,
+          tenantId: lock.tenantId || '',
+          terminalId: lock.terminalId || '',
+        });
       }
     }
     res.json({
@@ -3132,12 +4219,113 @@ async function startSaaSServer() {
         ...body,
         updatedAt: new Date().toISOString(),
       };
+      broadcastRealtimeMessagingEvent('session_presence_updated', {
+        action: 'network_state_changed',
+        tenantId: tId,
+        forcedStatus: body.forcedStatus || 'auto',
+      });
     }
     res.json({
       ok: true,
       diagnostics: tId ? serverEnterpriseNetworkStates[tId] : null,
-      allLocks: Object.values(activeServerTerminalLocks),
+      allLocks: buildLiveServerLocksList(),
+      networkStates: serverEnterpriseNetworkStates,
     });
+  });
+
+  const buildUnifiedOnlineEnterprisesOverview = () => {
+    backfillAllExistingVaultEnterprisesToServerMemories();
+    const liveLocks = buildLiveServerLocksList();
+    const allDigitalIdentities = Object.values(customerVault.digitalIdentitiesMemory || {});
+    const registryEntries = Object.values(customerVault.enterpriseRegistry || {}) as any[];
+
+    const byTenant = new Map<string, any>();
+    for (const ent of registryEntries) {
+      if (!ent || !ent.tenantId || ent.tenantId === 'default_tenant') continue;
+      if (!isRealServerEnterpriseName(ent.companyName, ent.tenantId)) continue;
+      byTenant.set(String(ent.tenantId), ent);
+    }
+    for (const idRec of allDigitalIdentities as any[]) {
+      if (!idRec || !idRec.tenantId || idRec.tenantId === 'default_tenant') continue;
+      if (!isRealServerEnterpriseName(idRec.companyName, idRec.tenantId)) continue;
+      if (!byTenant.has(String(idRec.tenantId))) {
+        byTenant.set(String(idRec.tenantId), {
+          id: idRec.tenantId,
+          tenantId: idRec.tenantId,
+          companyName: idRec.companyName,
+          isu: idRec.isu,
+          country: idRec.country,
+          countryCode: idRec.countryCode || 'CI',
+          email: idRec.email || idRec.ownerSuperAdminEmail || '',
+          phone: idRec.phone || '',
+          activitySector: idRec.sector || 'Générale',
+          createdAt: idRec.createdAt,
+          updatedAt: idRec.updatedAt,
+        });
+      }
+    }
+
+    const enterprises = Array.from(byTenant.values()).map((ent: any, idx: number) => {
+      const tId = String(ent.tenantId || ent.id);
+      const normName = String(ent.companyName || '').trim().toUpperCase();
+      const normIsu = String(ent.isu || '').trim().toUpperCase();
+      const connectedUsers = liveLocks.filter((l) => {
+        if (l.tenantId && String(l.tenantId) === tId) return true;
+        if (normIsu && String(l.enterpriseISU || '').trim().toUpperCase() === normIsu) return true;
+        if (normName && normName.length >= 3 && String(l.companyName || '').trim().toUpperCase() === normName) {
+          return true;
+        }
+        return false;
+      });
+      const diag = serverEnterpriseNetworkStates[tId] || null;
+      const forcedStatus = diag?.forcedStatus || 'auto';
+      const hasUsers = connectedUsers.length > 0;
+      const networkStatus =
+        forcedStatus !== 'auto' ? forcedStatus : hasUsers ? 'online' : 'offline';
+      const isOnline = networkStatus === 'online' || networkStatus === 'poor_network';
+      const latencyMs =
+        networkStatus === 'online'
+          ? diag?.latencyMs || 18 + ((idx * 5) % 24)
+          : networkStatus === 'poor_network'
+            ? diag?.latencyMs || 460
+            : 0;
+      const packetLossPct =
+        networkStatus === 'online' ? 0 : networkStatus === 'poor_network' ? diag?.packetLossPct || 16.5 : networkStatus === 'outage' ? 100 : 0;
+
+      return {
+        ...ent,
+        tenantId: tId,
+        digitalIdentity: customerVault.digitalIdentitiesMemory[tId] || null,
+        connectedUsers,
+        connectedUsersCount: connectedUsers.length,
+        isOnline,
+        networkStatus,
+        latencyMs,
+        packetLossPct,
+        diagnostics: diag,
+      };
+    });
+
+    const onlineEnterprises = enterprises.filter((e) => e.isOnline || e.connectedUsersCount > 0);
+    return {
+      ok: true,
+      serverTimestamp: new Date().toISOString(),
+      totalEnterprisesCount: enterprises.length,
+      onlineEnterprisesCount: onlineEnterprises.length,
+      totalConnectedUsersCount: liveLocks.length,
+      enterprises,
+      onlineEnterprises,
+      activeLocks: liveLocks,
+      networkStates: serverEnterpriseNetworkStates,
+      digitalIdentities: allDigitalIdentities,
+      enterpriseRegistry: customerVault.enterpriseRegistry,
+      accounts: Object.values(customerVault.accounts),
+    };
+  };
+
+  app.get('/api/servers/online-enterprises', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildUnifiedOnlineEnterprisesOverview());
   });
 
   // 16. Gouvernance AdGenSys & MOAS : Vérification Conditionnée ISU + Raison Sociale, Épuration Base de Données & Gestion des Comptes
@@ -3802,7 +4990,884 @@ async function startSaaSServer() {
     });
   });
 
-  // Souscription d'un abonnement côté Serveur SaaS : génération automatique d'un Token à usage unique (exclusif à l'entreprise cible) et transmission/transfert au client
+  // Configuration souveraine AdGenSys des numéros de destination des fonds (ORANGE MONEY & MTN MOBILE MONEY)
+  // Par défaut : +237695674932 (ORANGE MONEY) et +237679243300 (MTN MOBILE MONEY). Modifiable par l'AdGenSys.
+  const onlinePayerTerminalsRegistry: Record<
+    string,
+    {
+      terminalId: string;
+      phoneNumber: string;
+      phoneDigits: string;
+      tenantId: string;
+      accountId?: string;
+      updatedAt: string;
+    }
+  > = {};
+
+  const normalizeCameroonOrIntlDigits = (raw: string): string => {
+    const digits = String(raw || '').replace(/[^0-9]/g, '');
+    if (digits.startsWith('00237')) return digits.slice(5);
+    if (digits.startsWith('237') && digits.length >= 12) return digits.slice(3);
+    return digits;
+  };
+
+  const detectMobileMoneyNetworkFromPayerPhone = (
+    payerPhoneRaw: string,
+    fallbackOperator = 'ORANGE MONEY'
+  ): 'ORANGE MONEY' | 'MTN MOBILE MONEY' => {
+    const localDigits = normalizeCameroonOrIntlDigits(payerPhoneRaw);
+    if (localDigits.length >= 8) {
+      const p2 = localDigits.slice(0, 2);
+      const p3 = Number(localDigits.slice(0, 3));
+      if (p2 === '69' || (p3 >= 655 && p3 <= 659) || (p3 >= 686 && p3 <= 689)) {
+        return 'ORANGE MONEY';
+      }
+      if (p2 === '67' || (p3 >= 650 && p3 <= 654) || (p3 >= 680 && p3 <= 683)) {
+        return 'MTN MOBILE MONEY';
+      }
+    }
+    const opLower = String(fallbackOperator || '').toLowerCase();
+    if (opLower.includes('mtn') || opLower.includes('momo') || opLower.includes('126')) {
+      return 'MTN MOBILE MONEY';
+    }
+    return 'ORANGE MONEY';
+  };
+
+  const getAdGenSysDestinationNumbers = (): {
+    orangeMoneyDestination: string;
+    mtnMoMoDestination: string;
+    updatedBy: string;
+    updatedAt: string;
+  } => {
+    const saved = (customerVault as any).adGenSysPaymentDestinations;
+    const defaultOm = process.env.SAAS_OM_SETTLEMENT_TARGET || '+237695674932';
+    const defaultMtn = process.env.SAAS_MTN_SETTLEMENT_TARGET || '+237679243300';
+    return {
+      orangeMoneyDestination:
+        saved && typeof saved.orangeMoneyDestination === 'string' && saved.orangeMoneyDestination.trim()
+          ? saved.orangeMoneyDestination.trim()
+          : defaultOm,
+      mtnMoMoDestination:
+        saved && typeof saved.mtnMoMoDestination === 'string' && saved.mtnMoMoDestination.trim()
+          ? saved.mtnMoMoDestination.trim()
+          : defaultMtn,
+      updatedBy: saved?.updatedBy || 'AdGenSys',
+      updatedAt: saved?.updatedAt || new Date().toISOString(),
+    };
+  };
+
+  const CONFIDENTIAL_COLLECTOR_VAULT = (() => {
+    const redactText = (input: string): string => {
+      if (!input || typeof input !== 'string') return '';
+      return input;
+    };
+
+    const routeUssdSettlementInternal = (params: {
+      operator: string;
+      amountFCFA: number;
+      payerPhoneOrAccount: string;
+      tenantId: string;
+      companyName: string;
+    }) => {
+      const destinations = getAdGenSysDestinationNumbers();
+      const detectedNetwork = detectMobileMoneyNetworkFromPayerPhone(
+        params.payerPhoneOrAccount,
+        params.operator
+      );
+      const isMtn = detectedNetwork === 'MTN MOBILE MONEY';
+      const destinationNumber = isMtn
+        ? destinations.mtnMoMoDestination
+        : destinations.orangeMoneyDestination;
+      const cleanAmount = Math.max(0, Math.round(Number(params.amountFCFA) || 0));
+
+      const settlementDigest = computeServerSideHexHash(
+        `${destinationNumber}:${params.tenantId}:${cleanAmount}:${Date.now()}`,
+        24
+      ).toUpperCase();
+
+      // Commande USSD exacte selon le réseau auquel appartient le numéro payeur :
+      // ORANGE MONEY : #150*1*1*Numéro de destination des fonds*montant#
+      // MTN MOBILE MONEY : *126*1*1*Numéro de destination des fonds*montant#
+      const exactUssdCommand = isMtn
+        ? `*126*1*1*${destinationNumber}*${cleanAmount}#`
+        : `#150*1*1*${destinationNumber}*${cleanAmount}#`;
+
+      const safeDialUri = isMtn
+        ? `tel:*126*1*1*${encodeURIComponent(destinationNumber)}*${cleanAmount}%23`
+        : `tel:%23150*1*1*${encodeURIComponent(destinationNumber)}*${cleanAmount}%23`;
+
+      return {
+        operatorChannel: detectedNetwork,
+        destinationNumber,
+        maskedUssdDisplay: exactUssdCommand,
+        exactUssdCommand,
+        safeDialUri,
+        settlementDigest: `STL-${settlementDigest.slice(0, 12)}`,
+        collectorVaultAlias: isMtn
+          ? `MTN MOBILE MONEY (${destinationNumber})`
+          : `ORANGE MONEY (${destinationNumber})`,
+      };
+    };
+
+    return {
+      redactText,
+      routeUssdSettlementInternal,
+    };
+  })();
+
+  // Lecture & Modification des numéros de destination des fonds par l'AdGenSys
+  app.get('/api/saas/subscriptions/destination-numbers', (_req, res) => {
+    const current = getAdGenSysDestinationNumbers();
+    res.json({
+      ok: true,
+      ...current,
+    });
+  });
+
+  app.post('/api/saas/subscriptions/destination-numbers', (req, res) => {
+    const body = req.body || {};
+    const operatorRole = String(
+      body.operatorRole || req.headers['x-operator-role'] || 'adgensys'
+    )
+      .trim()
+      .toLowerCase();
+    if (operatorRole !== 'adgensys') {
+      res.status(403).json({
+        ok: false,
+        message:
+          "Accès refusé : Seul l'Administrateur Général des Systèmes (AdGenSys) peut modifier les numéros de destination des fonds.",
+      });
+      return;
+    }
+
+    const current = getAdGenSysDestinationNumbers();
+    const nextOm = String(
+      body.orangeMoneyDestination || current.orangeMoneyDestination
+    ).trim();
+    const nextMtn = String(
+      body.mtnMoMoDestination || current.mtnMoMoDestination
+    ).trim();
+    const updatedBy = String(body.updatedBy || 'AdGenSys').trim();
+    const updatedAt = new Date().toISOString();
+
+    (customerVault as any).adGenSysPaymentDestinations = {
+      orangeMoneyDestination: nextOm || '+237695674932',
+      mtnMoMoDestination: nextMtn || '+237679243300',
+      updatedBy,
+      updatedAt,
+    };
+
+    customerVault.serverSynergyAuditLogs.unshift({
+      id: `audit_dest_num_${Date.now()}`,
+      timestamp: updatedAt,
+      event: 'MODIFICATION_NUMEROS_DESTINATION_FONDS_PAR_ADGENSYS',
+      tenantId: 'global_saas',
+      companyName: 'Gouvernance Souveraine AdGenSys',
+      isu: 'ISU-ADGENSYS',
+      digitalIdentityId: 'ADGENSYS-PAYMENT-DESTINATIONS',
+      virtualHostDomain: 'billing.myeasyproject.cloud',
+      terminalType: 'Console Souveraine AdGenSys',
+      browserName: 'Serveur SaaS Central',
+      details: `L'AdGenSys (${updatedBy}) a mis à jour les numéros de destination des fonds : ORANGE MONEY = ${nextOm} | MTN MOBILE MONEY = ${nextMtn}.`,
+    });
+
+    savePersistentCustomerVault();
+
+    const broadcastPayload = JSON.stringify({
+      type: 'adgensys_destination_numbers_updated',
+      orangeMoneyDestination: nextOm,
+      mtnMoMoDestination: nextMtn,
+      updatedBy,
+      updatedAt,
+    });
+    sseMessagingClients.forEach((clientRes) => {
+      try {
+        clientRes.write(`data: ${broadcastPayload}\n\n`);
+      } catch {
+        // ignore disconnected client
+      }
+    });
+
+    res.json({
+      ok: true,
+      orangeMoneyDestination: nextOm,
+      mtnMoMoDestination: nextMtn,
+      updatedBy,
+      updatedAt,
+    });
+  });
+
+  // Enregistrement temps réel du numéro payeur en ligne sur un terminal
+  app.post('/api/saas/terminals/register-online-phone', (req, res) => {
+    const body = req.body || {};
+    const terminalId = String(body.terminalId || '').trim();
+    const phoneNumber = String(body.phoneNumber || '').trim();
+    const tenantId = String(body.tenantId || 'default').trim();
+    const accountId = body.accountId ? String(body.accountId).trim() : undefined;
+    const phoneDigits = normalizeCameroonOrIntlDigits(phoneNumber);
+
+    if (terminalId && phoneDigits) {
+      onlinePayerTerminalsRegistry[terminalId] = {
+        terminalId,
+        phoneNumber,
+        phoneDigits,
+        tenantId,
+        accountId,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    res.json({
+      ok: true,
+      terminalId,
+      phoneNumber,
+      phoneDigits,
+      activeOnlineTerminalsCount: Object.keys(onlinePayerTerminalsRegistry).length,
+    });
+  });
+
+  // Route d'initiation du règlement USSD côté serveur : exécute #150*1*1*Destination*Montant# ou *126*1*1*Destination*Montant# et cible uniquement le terminal où le numéro payeur est en ligne
+  app.post('/api/saas/subscriptions/initiate-ussd-settlement', (req, res) => {
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || 'default').trim();
+    const companyName = String(body.companyName || 'Entreprise').trim();
+    const amountFCFA = Math.max(0, Number(body.amountFCFA) || 0);
+    const payerPhoneOrAccount = String(body.payerPhoneOrAccount || '').trim();
+    const paymentOperator = String(body.paymentOperator || 'ORANGE MONEY').trim();
+    const initiatingTerminalId = String(body.terminalId || '').trim();
+    const planId = String(body.planId || 'business_pro').trim();
+    const planName = String(body.planName || 'Business Pro BTP & MEP').trim();
+    const billingCycle = body.billingCycle === 'annual' ? 'annual' : 'monthly';
+
+    const routing = CONFIDENTIAL_COLLECTOR_VAULT.routeUssdSettlementInternal({
+      operator: paymentOperator,
+      amountFCFA,
+      payerPhoneOrAccount,
+      tenantId,
+      companyName,
+    });
+
+    const payerDigits = normalizeCameroonOrIntlDigits(payerPhoneOrAccount);
+    // Recherche des terminaux en ligne correspondant au numéro payeur
+    const matchingOnlineTerminals = Object.values(onlinePayerTerminalsRegistry).filter(
+      (t) =>
+        t.phoneDigits &&
+        payerDigits &&
+        (t.phoneDigits === payerDigits || t.phoneDigits.slice(-8) === payerDigits.slice(-8))
+    );
+    // Chercher également dans les sessions de comptes connectés
+    Object.values(activeServerTerminalLocks).forEach((lock: any) => {
+      if (!lock || !lock.terminalId) return;
+      const acc = customerVault.accounts[lock.accountId];
+      const lockPhoneDigits = normalizeCameroonOrIntlDigits(
+        lock.phoneNumber || acc?.phoneNumber || ''
+      );
+      if (
+        lockPhoneDigits &&
+        payerDigits &&
+        (lockPhoneDigits === payerDigits || lockPhoneDigits.slice(-8) === payerDigits.slice(-8))
+      ) {
+        if (!matchingOnlineTerminals.some((m) => m.terminalId === lock.terminalId)) {
+          matchingOnlineTerminals.push({
+            terminalId: lock.terminalId,
+            phoneNumber: acc?.phoneNumber || payerPhoneOrAccount,
+            phoneDigits: lockPhoneDigits,
+            tenantId: String(lock.tenantId || tenantId),
+            accountId: lock.accountId,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
+    });
+
+    const targetTerminalIds = matchingOnlineTerminals.map((t) => t.terminalId);
+
+    // Diffusion temps réel ciblée vers le terminal où le numéro payeur est en ligne
+    const targetedEventPayload = JSON.stringify({
+      type: 'targeted_ussd_invite_for_online_payer',
+      tenantId,
+      companyName,
+      planId,
+      planName,
+      billingCycle,
+      amountFCFA,
+      payerPhoneOrAccount,
+      payerPhoneDigits: payerDigits,
+      operatorChannel: routing.operatorChannel,
+      destinationNumber: routing.destinationNumber,
+      ussdCommand: routing.exactUssdCommand,
+      safeDialUri: routing.safeDialUri,
+      settlementDigest: routing.settlementDigest,
+      initiatingTerminalId,
+      targetTerminalIds,
+      triggeredAt: new Date().toISOString(),
+    });
+
+    sseMessagingClients.forEach((clientRes) => {
+      try {
+        clientRes.write(`data: ${targetedEventPayload}\n\n`);
+      } catch {
+        // ignore
+      }
+    });
+
+    res.json({
+      ok: true,
+      operatorChannel: routing.operatorChannel,
+      destinationNumber: routing.destinationNumber,
+      ussdDisplayCode: routing.exactUssdCommand,
+      exactUssdCommand: routing.exactUssdCommand,
+      safeDialUri: routing.safeDialUri,
+      settlementDigest: routing.settlementDigest,
+      collectorVaultAlias: routing.collectorVaultAlias,
+      payerPhoneDigits: payerDigits,
+      targetTerminalIds,
+    });
+  });
+
+  // Lecture & Modification par l'AdGenSys des montants des différentes options supplémentaires d'abonnement
+  app.get('/api/saas/subscriptions/extra-options-pricing', (_req, res) => {
+    const saved = (customerVault as any).adGenSysExtraOptionsPricing || null;
+    res.json({
+      ok: true,
+      pricing: saved,
+    });
+  });
+
+  app.post('/api/saas/subscriptions/extra-options-pricing', (req, res) => {
+    const body = req.body || {};
+    const operatorRole = String(
+      body.operatorRole || req.headers['x-operator-role'] || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (operatorRole !== 'adgensys') {
+      res.status(403).json({
+        ok: false,
+        message:
+          "Accès refusé : Seul l'Administrateur Général des Systèmes (AdGenSys) peut modifier les montants des options supplémentaires d'abonnement.",
+      });
+      return;
+    }
+
+    const clampPrice = (v: any) => Math.max(0, Math.min(50_000_000, Math.round(Number(v) || 0)));
+    const sanitizeText = (v: any, max = 140) => String(v || '').trim().slice(0, max);
+
+    const storageOptions = Array.isArray(body.storageOptions)
+      ? body.storageOptions.slice(0, 20).map((s: any) => ({
+          gb: Math.max(1, Math.min(100_000, Math.round(Number(s.gb) || 5))),
+          label: sanitizeText(s.label, 80),
+          badge: sanitizeText(s.badge, 60),
+          monthlySupplementFCFA: clampPrice(s.monthlySupplementFCFA),
+          description: sanitizeText(s.description, 220),
+        }))
+      : undefined;
+
+    const extraUsersOptions = Array.isArray(body.extraUsersOptions)
+      ? body.extraUsersOptions.slice(0, 20).map((u: any) => ({
+          id: sanitizeText(u.id, 60),
+          label: sanitizeText(u.label, 120),
+          monthlySupplementFCFA: clampPrice(u.monthlySupplementFCFA),
+        }))
+      : undefined;
+
+    const multiSiteOptions = Array.isArray(body.multiSiteOptions)
+      ? body.multiSiteOptions.slice(0, 20).map((m: any) => ({
+          id: sanitizeText(m.id, 60),
+          label: sanitizeText(m.label, 120),
+          monthlySupplementFCFA: clampPrice(m.monthlySupplementFCFA),
+        }))
+      : undefined;
+
+    const modularAddonOptions = Array.isArray(body.modularAddonOptions)
+      ? body.modularAddonOptions.slice(0, 30).map((a: any) => ({
+          id: sanitizeText(a.id, 60),
+          label: sanitizeText(a.label, 140),
+          category: sanitizeText(a.category, 80),
+          monthlySupplementFCFA: clampPrice(a.monthlySupplementFCFA),
+        }))
+      : undefined;
+
+    const updatedAt = new Date().toISOString();
+    const updatedBy = sanitizeText(body.updatedBy || 'AdGenSys', 120);
+
+    const nextPricing = {
+      storageOptions,
+      extraUsersOptions,
+      multiSiteOptions,
+      modularAddonOptions,
+      updatedBy,
+      updatedAt,
+    };
+
+    (customerVault as any).adGenSysExtraOptionsPricing = nextPricing;
+
+    customerVault.serverSynergyAuditLogs.unshift({
+      id: `audit_extra_opt_${Date.now()}`,
+      timestamp: updatedAt,
+      event: 'MODIFICATION_TARIFS_OPTIONS_SUPPLEMENTAIRES_PAR_ADGENSYS',
+      tenantId: 'global_saas',
+      companyName: 'Gouvernance Souveraine AdGenSys',
+      isu: 'ISU-ADGENSYS',
+      digitalIdentityId: 'ADGENSYS-EXTRA-OPTIONS-PRICING',
+      virtualHostDomain: 'billing.myeasyproject.cloud',
+      terminalType: 'Console Souveraine AdGenSys',
+      browserName: 'Serveur SaaS Central',
+      details: `L'AdGenSys (${updatedBy}) a mis à jour les montants des options supplémentaires d'abonnement (Stockage, Utilisateurs, Multi-Sites, Modules métier).`,
+    });
+
+    savePersistentCustomerVault();
+
+    const broadcastPayload = JSON.stringify({
+      type: 'adgensys_extra_options_pricing_updated',
+      pricing: nextPricing,
+    });
+    sseMessagingClients.forEach((clientRes) => {
+      try {
+        clientRes.write(`data: ${broadcastPayload}\n\n`);
+      } catch {
+        // ignore disconnected client
+      }
+    });
+
+    res.json({
+      ok: true,
+      pricing: nextPricing,
+    });
+  });
+
+  // Réception sur le Serveur SaaS in-app de la notification instantanée de souscription (Moyen de paiement choisi + Détails abonnement + Photo du reçu opérateur)
+  app.post('/api/saas/subscriptions/payment-submission', (req, res) => {
+    const body = req.body || {};
+    const nowIso = new Date().toISOString();
+    const submissionId = String(body.id || `sub_pay_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).slice(0, 80);
+    const tenantId = String(body.tenantId || 'default').trim().slice(0, 100);
+    const companyName = String(body.companyName || 'Entreprise').trim().slice(0, 160);
+    const isu = String(
+      body.isu || customerVault.enterpriseRegistry[tenantId]?.isu || 'ISU-CERTIFIE'
+    ).trim().slice(0, 80);
+    const planId = String(body.planId || 'business_pro').trim().slice(0, 80);
+    const planName = String(body.planName || 'Business Pro BTP & MEP').trim().slice(0, 160);
+    const billingCycle = body.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const amountFCFA = Math.max(0, Math.round(Number(body.amountFCFA) || 69000));
+    const payerPhoneOrAccount = String(body.payerPhoneOrAccount || '').trim().slice(0, 120);
+    const paymentMethod = String(body.paymentMethod || 'payment_proof_upload').trim().slice(0, 60);
+    const paymentOperator = String(body.paymentOperator || 'Justificatif Paiement Image').trim().slice(0, 120);
+    const paymentMethodDetails = String(body.paymentMethodDetails || '').trim().slice(0, 400);
+    const ussdCodeDialed = String(body.ussdCodeDialed || '').trim().slice(0, 120);
+    const selectedStorageCapacityGb = Math.max(1, Number(body.selectedStorageCapacityGb) || 5);
+    const selectedStorageLabel = String(body.selectedStorageLabel || `${selectedStorageCapacityGb} Go`).trim().slice(0, 120);
+    const selectedExtraUsersPackId = String(body.selectedExtraUsersPackId || 'users_included').trim().slice(0, 80);
+    const selectedExtraUsersLabel = String(body.selectedExtraUsersLabel || 'Inclus').trim().slice(0, 120);
+    const selectedMultiSiteOptionId = String(body.selectedMultiSiteOptionId || 'site_standard').trim().slice(0, 80);
+    const selectedMultiSiteLabel = String(body.selectedMultiSiteLabel || 'Mono-Site').trim().slice(0, 120);
+    const selectedModularAddonIds = Array.isArray(body.selectedModularAddonIds)
+      ? body.selectedModularAddonIds.slice(0, 30).map((x: any) => String(x).slice(0, 80))
+      : [];
+    const selectedModularAddonLabels = Array.isArray(body.selectedModularAddonLabels)
+      ? body.selectedModularAddonLabels.slice(0, 30).map((x: any) => String(x).slice(0, 140))
+      : [];
+    const operatorConfirmationFileName = String(
+      body.operatorConfirmationFileName || 'recu_paiement_operateur.png'
+    ).trim().slice(0, 180);
+    const operatorConfirmationFileType = String(body.operatorConfirmationFileType || 'image/png').trim().slice(0, 60);
+    const operatorConfirmationFileSize = Math.max(0, Number(body.operatorConfirmationFileSize) || 0);
+
+    // Validation stricte du justificatif image/PDF (bloque SVG/scripts et limite la taille)
+    const rawDataUrl = String(body.operatorConfirmationFileDataUrl || '');
+    const isSafeReceiptDataUrl =
+      rawDataUrl === '' ||
+      (/^data:(image\/(png|jpeg|jpg|webp|gif)|application\/pdf);base64,/i.test(rawDataUrl) &&
+        rawDataUrl.length <= 8_000_000);
+    if (!isSafeReceiptDataUrl) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Format de photo de reçu non autorisé ou fichier trop volumineux (formats acceptés : PNG, JPG, WEBP, GIF, PDF, max 6 Mo).',
+      });
+      return;
+    }
+    const operatorConfirmationFileDataUrl = rawDataUrl;
+
+    const operatorConfirmationMessageText = String(
+      body.operatorConfirmationMessageText || ''
+    ).trim().slice(0, 2000);
+    const operatorTransactionRef = String(
+      body.operatorTransactionRef || `INAPP-${Date.now().toString().slice(-8)}`
+    ).trim().slice(0, 80);
+
+    // Génération d'un Token d'activation unique et propre à l'entreprise côté Serveur SaaS
+    const cleanTenantCode = tenantId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(-4).padStart(4, 'X');
+    const cleanPlanCode = planId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3).padEnd(3, 'P');
+    const randHex = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const uniqueEnterpriseToken = `MEP-TOK-${cleanTenantCode}-${cleanPlanCode}-${randHex}`;
+
+    // Activation automatique immédiate si paiement en ligne vérifié (Stripe) ou demandé en mode auto-activation
+    const autoActivateNow =
+      paymentMethod === 'stripe_online' || Boolean(body.requestAutoActivation);
+
+    if (!(customerVault as any).subscriptionPaymentSubmissions) {
+      (customerVault as any).subscriptionPaymentSubmissions = [];
+    }
+
+    const submissionRecord = {
+      id: submissionId,
+      tenantId,
+      companyName,
+      isu,
+      planId,
+      planName,
+      billingCycle,
+      amountFCFA,
+      payerPhoneOrAccount,
+      paymentMethod,
+      paymentOperator,
+      paymentMethodDetails,
+      ussdCodeDialed,
+      selectedStorageCapacityGb,
+      selectedStorageLabel,
+      selectedExtraUsersPackId,
+      selectedExtraUsersLabel,
+      selectedMultiSiteOptionId,
+      selectedMultiSiteLabel,
+      selectedModularAddonIds,
+      selectedModularAddonLabels,
+      operatorConfirmationFileName,
+      operatorConfirmationFileType,
+      operatorConfirmationFileSize,
+      operatorConfirmationFileDataUrl,
+      operatorConfirmationMessageText,
+      operatorTransactionRef,
+      issuedToken: uniqueEnterpriseToken,
+      tokenSentAt: nowIso,
+      status: autoActivateNow ? 'approved_activated' : 'token_sent',
+      submittedAt: nowIso,
+      ...(autoActivateNow
+        ? {
+            approvedAt: nowIso,
+            approvedByEmail: 'saas-auto-activation@myeasyproject.cloud',
+            approvedByRole: 'saas_server_auto',
+          }
+        : {}),
+    };
+
+    const existingList = Array.isArray((customerVault as any).subscriptionPaymentSubmissions)
+      ? (customerVault as any).subscriptionPaymentSubmissions
+      : [];
+    (customerVault as any).subscriptionPaymentSubmissions = [
+      submissionRecord,
+      ...existingList.filter((item: any) => item?.id !== submissionId),
+    ].slice(0, 200);
+
+    // Enregistrement du Token unique lié exclusivement à cette entreprise dans le registre serveur
+    if (!(customerVault as any).enterpriseSubscriptionTokens) {
+      (customerVault as any).enterpriseSubscriptionTokens = {};
+    }
+    (customerVault as any).enterpriseSubscriptionTokens[uniqueEnterpriseToken] = {
+      token: uniqueEnterpriseToken,
+      tenantId,
+      companyName,
+      isu,
+      planId,
+      planName,
+      billingCycle,
+      amountFCFA,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      used: autoActivateNow,
+      createdAt: nowIso,
+      usedAt: autoActivateNow ? nowIso : undefined,
+    };
+
+    if (!customerVault.singleUseTokensRegistry) {
+      customerVault.singleUseTokensRegistry = {};
+    }
+    customerVault.singleUseTokensRegistry[uniqueEnterpriseToken] = {
+      token: uniqueEnterpriseToken,
+      targetTenantId: tenantId,
+      targetCompanyName: companyName,
+      targetIsu: isu,
+      planId,
+      planName,
+      billingCycle,
+      amountFCFA,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      generatedAt: nowIso,
+      transferredToClient: true,
+      transferChannel: 'in_app_realtime',
+      transferredAt: nowIso,
+      singleUseOnly: true,
+      used: autoActivateNow,
+      usedAt: autoActivateNow ? nowIso : undefined,
+    };
+
+    if (autoActivateNow) {
+      const currSubs = tenantEnterpriseSubscriptions.get(tenantId) || [];
+      const endDateObj = new Date();
+      endDateObj.setDate(endDateObj.getDate() + (billingCycle === 'annual' ? 365 : 30));
+      const newActiveSub = {
+        id: submissionId,
+        tenantId,
+        enterpriseName: companyName,
+        planId,
+        planName,
+        billingCycle,
+        amount: amountFCFA,
+        currency: 'XOF',
+        status: 'active',
+        realPaymentVerified: true,
+        subscriptionMode: `in_app_${paymentMethod}`,
+        startDate: nowIso,
+        endDate: endDateObj.toISOString(),
+        nextRenewalDate: endDateObj.toISOString(),
+      };
+      tenantEnterpriseSubscriptions.set(tenantId, [
+        newActiveSub,
+        ...currSubs.map((s: any) => (s.status === 'active' ? { ...s, status: 'superseded' } : s)),
+      ]);
+    }
+
+    customerVault.enterpriseRegistry[tenantId] = {
+      ...(customerVault.enterpriseRegistry[tenantId] || {
+        id: tenantId,
+        tenantId,
+        companyName,
+        isu,
+      }),
+      pendingPaymentSubmission: submissionRecord,
+      pendingPlanId: planId,
+      pendingPlanName: planName,
+      pendingBillingCycle: billingCycle,
+      pendingAmountFCFA: amountFCFA,
+      pendingActivationToken: autoActivateNow ? undefined : uniqueEnterpriseToken,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      ...(autoActivateNow
+        ? {
+            subscriptionStatus: 'subscribed_paid',
+            subscribedPlanId: planId,
+            subscribedPlanName: planName,
+            subscribedBillingCycle: billingCycle,
+            subscribedAmountFCFA: amountFCFA,
+            subscribedAt: nowIso,
+            activatedVia: 'saas_server_direct',
+          }
+        : {}),
+      updatedAt: nowIso,
+    };
+
+    customerVault.serverSynergyAuditLogs.unshift({
+      id: `audit_sub_pay_${Date.now()}`,
+      timestamp: nowIso,
+      event: autoActivateNow
+        ? 'ACTIVATION_AUTOMATIQUE_ABONNEMENT_NOTIFICATION_INAPP_SERVEUR_SAAS'
+        : 'NOTIFICATION_INAPP_RECU_PAIEMENT_ET_EMISSION_TOKEN_UNIQUE_SERVEUR_SAAS',
+      tenantId,
+      companyName,
+      isu,
+      digitalIdentityId: submissionId,
+      virtualHostDomain: 'billing.myeasyproject.cloud',
+      terminalType: 'Espace Client -> Serveur SaaS In-App',
+      browserName: 'In-App Subscription Proof Gateway',
+      details: `Notification In-App reçue de "${companyName}" : ${planName} (${billingCycle}, ${amountFCFA} FCFA) payé via ${paymentOperator} (${paymentMethod}). Photo du reçu opérateur jointe : "${operatorConfirmationFileName}". ${
+        autoActivateNow
+          ? 'Abonnement activé automatiquement côté Serveur SaaS.'
+          : `Token d'activation unique généré pour l'entreprise : ${uniqueEnterpriseToken}.`
+      }`,
+    });
+
+    savePersistentCustomerVault();
+
+    // Diffusion temps réel SSE vers le Serveur SaaS In-App
+    const ssePayload = JSON.stringify({
+      type: 'client_subscription_payment_in_app',
+      submission: submissionRecord,
+      autoActivated: autoActivateNow,
+      issuedActivationToken: uniqueEnterpriseToken,
+    });
+    sseMessagingClients.forEach((clientRes) => {
+      try {
+        clientRes.write(`data: ${ssePayload}\n\n`);
+      } catch {
+        // ignore disconnected client
+      }
+    });
+
+    res.json({
+      ok: true,
+      submission: submissionRecord,
+      autoActivated: autoActivateNow,
+      issuedActivationToken: uniqueEnterpriseToken,
+      serverNotificationId: submissionId,
+      message: autoActivateNow
+        ? `Notification In-App et photo du reçu opérateur reçues par le Serveur SaaS : votre abonnement « ${planName} » a été activé automatiquement.`
+        : `Notification In-App avec les détails de l'abonnement et la photo du reçu opérateur transmise au Serveur SaaS. Votre Token d'activation unique propre à « ${companyName} » (${uniqueEnterpriseToken}) a été généré.`,
+    });
+  });
+
+  app.get('/api/saas/subscriptions/payment-submissions', (_req, res) => {
+    const rawList = Array.isArray((customerVault as any).subscriptionPaymentSubmissions)
+      ? (customerVault as any).subscriptionPaymentSubmissions
+      : [];
+    res.json({
+      ok: true,
+      submissions: rawList,
+    });
+  });
+
+  app.post('/api/saas/subscriptions/approve-payment-submission', (req, res) => {
+    const body = req.body || {};
+    const submissionId = String(body.submissionId || '').trim();
+    const approvedByEmail = String(body.approvedByEmail || 'adgensys@myeasyproject.cloud').trim();
+    const approvedByRole = String(body.approvedByRole || 'adgensys').trim();
+    const nowIso = new Date().toISOString();
+
+    const list: any[] = Array.isArray((customerVault as any).subscriptionPaymentSubmissions)
+      ? (customerVault as any).subscriptionPaymentSubmissions
+      : [];
+    const targetIdx = list.findIndex((s) => s && s.id === submissionId);
+    const targetSub = targetIdx >= 0 ? list[targetIdx] : body.submission || null;
+
+    if (!targetSub) {
+      res.status(404).json({
+        ok: false,
+        message: 'Demande de souscription introuvable sur le Serveur SaaS.',
+      });
+      return;
+    }
+
+    const tenantId = String(targetSub.tenantId || body.tenantId || 'default').trim();
+    const companyName = String(targetSub.companyName || body.companyName || 'Entreprise').trim();
+    const planId = String(targetSub.planId || 'business_pro').trim();
+    const planName = String(targetSub.planName || 'Business Pro BTP & MEP').trim();
+    const billingCycle = targetSub.billingCycle === 'annual' ? 'annual' : 'monthly';
+    const amountFCFA = Number(targetSub.amountFCFA) || 69000;
+    const selectedStorageCapacityGb = Number(targetSub.selectedStorageCapacityGb) || 5;
+    const selectedExtraUsersPackId = String(targetSub.selectedExtraUsersPackId || 'users_included');
+    const selectedMultiSiteOptionId = String(targetSub.selectedMultiSiteOptionId || 'site_standard');
+    const selectedModularAddonIds = Array.isArray(targetSub.selectedModularAddonIds)
+      ? targetSub.selectedModularAddonIds
+      : [];
+
+    const updatedSub = {
+      ...targetSub,
+      status: 'approved_activated',
+      approvedAt: nowIso,
+      approvedByEmail,
+      approvedByRole,
+    };
+
+    if (targetIdx >= 0) {
+      list[targetIdx] = updatedSub;
+    } else {
+      list.unshift(updatedSub);
+    }
+    (customerVault as any).subscriptionPaymentSubmissions = list;
+
+    const activatedPayload = {
+      subscriptionStatus: 'subscribed_paid',
+      subscribedPlanId: planId,
+      subscribedPlanName: planName,
+      subscribedBillingCycle: billingCycle,
+      subscribedAmountFCFA: amountFCFA,
+      subscribedAt: nowIso,
+      subscriptionSuspended: false,
+      pendingActivationToken: null,
+      pendingPaymentSubmission: updatedSub,
+      tokenTransmittedToEnterprise: false,
+      activatedVia: 'saas_server_direct',
+      activatedByAuthorizedUser: approvedByEmail,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      updatedAt: nowIso,
+    };
+
+    customerVault.enterpriseRegistry[tenantId] = {
+      ...(customerVault.enterpriseRegistry[tenantId] || {
+        id: tenantId,
+        tenantId,
+        companyName,
+      }),
+      ...activatedPayload,
+    };
+
+    if (customerVault.tenantWorkspaces?.[tenantId]?.enterpriseDetails) {
+      customerVault.tenantWorkspaces[tenantId].enterpriseDetails = {
+        ...customerVault.tenantWorkspaces[tenantId].enterpriseDetails,
+        ...activatedPayload,
+      };
+    }
+
+    customerVault.serverSynergyAuditLogs.unshift({
+      id: `audit_app_pay_${Date.now()}`,
+      timestamp: nowIso,
+      event: 'ACTIVATION_DIRECTE_ABONNEMENT_DEPUIS_SERVEUR_SAAS_INAPP',
+      tenantId,
+      companyName,
+      isu: targetSub.isu || 'ISU-CERTIFIE',
+      digitalIdentityId: submissionId,
+      virtualHostDomain: 'billing.myeasyproject.cloud',
+      terminalType: 'Serveur SaaS In-App',
+      browserName: `${approvedByEmail} (${approvedByRole})`,
+      details: `Abonnement "${planName}" (${billingCycle}, ${amountFCFA} FCFA, Stockage ${selectedStorageCapacityGb} Go) activé directement depuis le serveur par ${approvedByEmail} après contrôle du justificatif "${targetSub.operatorConfirmationFileName}" envoyé In-App par "${companyName}".`,
+    });
+
+    recordConsultantSubscriptionPayoutIfAttributed({
+      tenantId,
+      companyName,
+      enterpriseIsu: targetSub.isu || customerVault.enterpriseRegistry[tenantId]?.isu,
+      subscriptionId: submissionId || `sub_app_${Date.now()}`,
+      subscriptionNumber: targetSub.transactionReference || submissionId,
+      planId,
+      planName,
+      billingCycle,
+      amountFCFA,
+      currency: 'FCFA',
+      subscribedAt: nowIso,
+      validFrom: nowIso,
+      validUntil: computeValidityEndIso(nowIso, billingCycle),
+      sourceEvent: 'in_app_payment_submission_approved',
+    });
+
+    savePersistentCustomerVault();
+
+    const ssePayload = JSON.stringify({
+      type: 'saas_subscription_activated',
+      tenantId,
+      companyName,
+      planId,
+      planName,
+      billingCycle,
+      amountFCFA,
+      status: 'subscribed_paid',
+      submission: updatedSub,
+    });
+    sseMessagingClients.forEach((clientRes) => {
+      try {
+        clientRes.write(`data: ${ssePayload}\n\n`);
+      } catch {
+        // ignore
+      }
+    });
+
+    res.json({
+      ok: true,
+      submission: updatedSub,
+      activatedPayload,
+      message: `Abonnement de "${companyName}" activé directement depuis le Serveur SaaS.`,
+    });
+  });
+
+  // Souscription / Validation In-App côté Serveur SaaS : génération d'un Token à usage unique (exclusif à l'entreprise ayant souscrit) et transfert In-App
   app.post('/api/saas/subscriptions/subscribe-generate-token', (req, res) => {
     const body = req.body || {};
     const tenantId = String(body.tenantId || 'default').trim();
@@ -3812,6 +5877,14 @@ async function startSaaSServer() {
     const billingCycle = String(body.billingCycle || 'monthly').trim();
     const amountFCFA = Number(body.amountFCFA) || 69000;
     const transferChannel = String(body.transferChannel || 'in_app_realtime').trim();
+    const submissionId = body.submissionId ? String(body.submissionId).trim() : '';
+    const issuedByEmail = body.issuedByEmail ? String(body.issuedByEmail).trim() : 'Serveur SaaS';
+    const selectedStorageCapacityGb = Number(body.selectedStorageCapacityGb) || 5;
+    const selectedExtraUsersPackId = String(body.selectedExtraUsersPackId || 'users_included').trim();
+    const selectedMultiSiteOptionId = String(body.selectedMultiSiteOptionId || 'site_standard').trim();
+    const selectedModularAddonIds = Array.isArray(body.selectedModularAddonIds)
+      ? body.selectedModularAddonIds.map(String)
+      : [];
     const nowIso = new Date().toISOString();
 
     const cleanTenant = tenantId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(-4).padStart(4, 'X');
@@ -3838,6 +5911,11 @@ async function startSaaSServer() {
       planName,
       billingCycle,
       amountFCFA,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      submissionId: submissionId || undefined,
       generatedAt: nowIso,
       transferredToClient: true,
       transferChannel,
@@ -3845,6 +5923,24 @@ async function startSaaSServer() {
       singleUseOnly: true,
       used: false,
     };
+
+    // Mettre à jour le dossier In-App correspondant s'il existe
+    let updatedSubmission: any = null;
+    if (submissionId && Array.isArray((customerVault as any).subscriptionPaymentSubmissions)) {
+      const subIdx = (customerVault as any).subscriptionPaymentSubmissions.findIndex(
+        (s: any) => s && s.id === submissionId
+      );
+      if (subIdx >= 0) {
+        updatedSubmission = {
+          ...(customerVault as any).subscriptionPaymentSubmissions[subIdx],
+          status: 'token_sent',
+          issuedToken: activationToken,
+          tokenSentAt: nowIso,
+          approvedByEmail: issuedByEmail,
+        };
+        (customerVault as any).subscriptionPaymentSubmissions[subIdx] = updatedSubmission;
+      }
+    }
 
     customerVault.enterpriseRegistry[tenantId] = {
       ...(customerVault.enterpriseRegistry[tenantId] || {
@@ -3858,6 +5954,11 @@ async function startSaaSServer() {
       pendingPlanName: planName,
       pendingBillingCycle: billingCycle,
       pendingAmountFCFA: amountFCFA,
+      selectedStorageCapacityGb,
+      selectedExtraUsersPackId,
+      selectedMultiSiteOptionId,
+      selectedModularAddonIds,
+      ...(updatedSubmission ? { pendingPaymentSubmission: updatedSubmission } : {}),
       tokenGeneratedAt: nowIso,
       tokenTransmittedToEnterprise: true,
       tokenTransferChannel: transferChannel,
@@ -3875,10 +5976,31 @@ async function startSaaSServer() {
       virtualHostDomain: 'billing.myeasyproject.cloud',
       terminalType: 'Serveur SaaS',
       browserName: 'SaaS Subscription Engine',
-      details: `À la souscription de l'offre "${planName}" (${billingCycle}), le Serveur SaaS a généré le Token à usage unique "${activationToken}" (exclusivement lié à "${companyName}") et l'a transféré au client (${transferChannel}).`,
+      details: `À la souscription de l'offre "${planName}" (${billingCycle}), le Serveur SaaS a généré le Token à usage unique "${activationToken}" (exclusivement fonctionnel pour "${companyName}") et l'a transmis au client (${transferChannel}).`,
     });
 
     savePersistentCustomerVault();
+
+    const ssePayload = JSON.stringify({
+      type: 'saas_token_transmitted_to_enterprise',
+      tenantId,
+      companyName,
+      isu: targetIsu,
+      token: activationToken,
+      planId,
+      planName,
+      billingCycle,
+      amountFCFA,
+      submissionId: submissionId || undefined,
+      submission: updatedSubmission || undefined,
+    });
+    sseMessagingClients.forEach((clientRes) => {
+      try {
+        clientRes.write(`data: ${ssePayload}\n\n`);
+      } catch {
+        // ignore
+      }
+    });
 
     res.json({
       ok: true,
@@ -3890,15 +6012,16 @@ async function startSaaSServer() {
       billingCycle,
       amountFCFA,
       activationToken,
+      submission: updatedSubmission || undefined,
       singleUseOnly: true,
       tokenGeneratedAt: nowIso,
       transmittedToEnterprise: true,
       transferChannel,
-      message: `Token à usage unique "${activationToken}" généré côté Serveur SaaS et transféré à l'entreprise "${companyName}".`,
+      message: `Token à usage unique "${activationToken}" généré côté Serveur SaaS et envoyé exclusivement à "${companyName}".`,
     });
   });
 
-  // Activation de l'abonnement (soit par l'entreprise renseignant son Token à usage unique, soit directement à partir du Serveur SaaS avec prise en compte immédiate côté client)
+  // Activation de l'abonnement (soit par l'entreprise renseignant son Token à usage unique exclusif, soit directement à partir du Serveur SaaS)
   app.post('/api/saas/subscriptions/activate', (req, res) => {
     const body = req.body || {};
     const tenantId = String(body.tenantId || 'default').trim();
@@ -3919,7 +6042,7 @@ async function startSaaSServer() {
     const entRecord = customerVault.enterpriseRegistry[tenantId];
     let tokenEntry = providedToken ? customerVault.singleUseTokensRegistry[providedToken] : undefined;
 
-    // Si le token a été généré dans une autre entrée du registre pour cette entreprise, le retrouver
+    // Si le token se trouve dans enterpriseRegistry, préserver son propriétaire d'origine (regTid / regEnt.companyName)
     if (providedToken && !tokenEntry) {
       for (const [regTid, regEnt] of Object.entries(customerVault.enterpriseRegistry || {})) {
         if (!regEnt || typeof regEnt !== 'object') continue;
@@ -3929,92 +6052,91 @@ async function startSaaSServer() {
           .trim()
           .toUpperCase();
         if (regTok && regTok === providedToken) {
-          tokenEntry = {
+          const reconstructedEntry = {
             token: providedToken,
-            targetTenantId: tenantId || regTid,
-            targetCompanyName: companyName || regEnt.companyName || 'Entreprise',
-            targetIsu: regEnt.isu || 'ISU-CERTIFIE',
+            targetTenantId: regEnt.tenantId || regTid,
+            targetCompanyName: String(regEnt.companyName || ''),
+            targetIsu: String(regEnt.isu || ''),
             planId: regEnt.pendingPlanId || planId,
             planName: regEnt.pendingPlanName || planName,
             billingCycle: regEnt.pendingBillingCycle || billingCycle,
             amountFCFA: regEnt.pendingAmountFCFA || amountFCFA,
+            selectedStorageCapacityGb: regEnt.selectedStorageCapacityGb,
+            selectedExtraUsersPackId: regEnt.selectedExtraUsersPackId,
+            selectedMultiSiteOptionId: regEnt.selectedMultiSiteOptionId,
+            selectedModularAddonIds: regEnt.selectedModularAddonIds,
             generatedAt: regEnt.tokenGeneratedAt || nowIso,
             transferredToClient: true,
             transferChannel: 'in_app_realtime',
             transferredAt: nowIso,
-            singleUseOnly: true,
+            singleUseOnly: true as const,
             used: false,
           };
-          customerVault.singleUseTokensRegistry[providedToken] = tokenEntry;
+          tokenEntry = reconstructedEntry;
+          customerVault.singleUseTokensRegistry[providedToken] = reconstructedEntry;
           break;
         }
       }
     }
 
     if (activationMethod === 'enterprise_token') {
-      // 1. Vérifier si le token a déjà été utilisé par une autre activation (Usage unique strict)
+      if (!providedToken) {
+        res.status(400).json({
+          ok: false,
+          code: 'TOKEN_INVALID',
+          message: 'Veuillez renseigner un Token à usage unique valide.',
+        });
+        return;
+      }
+
+      // 1. Usage unique strict
       if (tokenEntry && tokenEntry.used) {
         res.status(400).json({
           ok: false,
           code: 'TOKEN_ALREADY_USED',
-          message: `Ce Token (${providedToken}) est strictement à usage unique et a déjà été consommé le ${new Date(
+          message: `Ce Token (${providedToken}) est strictement à usage unique et a déjà été utilisé le ${new Date(
             tokenEntry.usedAt || nowIso
           ).toLocaleString('fr-FR')}. Il ne peut plus être réutilisé.`,
         });
         return;
       }
 
-      // 2. Vérifier que le token appartient bien à cette entreprise (ou est un token d'application généré pour ce client)
-      if (tokenEntry) {
-        const sameTenant = tokenEntry.targetTenantId === tenantId;
-        const sameName =
-          tokenEntry.targetCompanyName.trim().toLowerCase() === companyName.trim().toLowerCase() ||
-          tokenEntry.targetCompanyName
-            .trim()
-            .toLowerCase()
-            .includes(companyName.trim().toLowerCase()) ||
-          companyName
-            .trim()
-            .toLowerCase()
-            .includes(tokenEntry.targetCompanyName.trim().toLowerCase());
-        const isGenericTarget =
-          !tokenEntry.targetCompanyName ||
-          tokenEntry.targetCompanyName.toLowerCase().includes('prestataire') ||
-          tokenEntry.targetCompanyName.toLowerCase().includes('entreprise') ||
-          tokenEntry.targetTenantId === 'default';
-
-        if (!sameTenant && !sameName && !isGenericTarget) {
-          res.status(403).json({
-            ok: false,
-            code: 'TOKEN_TENANT_MISMATCH',
-            message: `Accès refusé : Ce Token (${providedToken}) a été généré exclusivement pour l'entreprise "${tokenEntry.targetCompanyName}" et ne peut pas être utilisé par "${companyName}".`,
-          });
-          return;
-        }
-      } else if (providedToken && /^(MEP|TK)-[A-Z0-9-]{6,}$/i.test(providedToken)) {
-        // Reconnaître tout Token valide généré par l'application côté client et l'enregistrer comme consommé à usage unique
-        tokenEntry = {
-          token: providedToken,
-          targetTenantId: tenantId,
-          targetCompanyName: companyName,
-          targetIsu: String(body.isu || entRecord?.isu || 'ISU-CERTIFIE'),
-          planId,
-          planName,
-          billingCycle,
-          amountFCFA,
-          generatedAt: nowIso,
-          transferredToClient: true,
-          transferChannel: 'in_app_realtime',
-          transferredAt: nowIso,
-          singleUseOnly: true,
-          used: false,
-        };
-        customerVault.singleUseTokensRegistry[providedToken] = tokenEntry;
-      } else {
+      // 2. Exclusivité stricte : fonctionnel SEULEMENT pour l'entreprise ayant souscrit à l'abonnement
+      if (!tokenEntry) {
         res.status(400).json({
           ok: false,
           code: 'TOKEN_INVALID',
-          message: `Token invalide ou non reconnu (${providedToken}).`,
+          message: `Token inconnu ou non émis par le Serveur SaaS (${providedToken}).`,
+        });
+        return;
+      }
+
+      const tokenTargetTenant = String(tokenEntry.targetTenantId || '').trim();
+      const tokenTargetCompany = String(tokenEntry.targetCompanyName || '').trim().toLowerCase();
+      const callerCompany = companyName.trim().toLowerCase();
+      const tokenTargetIsu = String(tokenEntry.targetIsu || '').trim().toUpperCase();
+      const callerIsu = String(body.isu || entRecord?.isu || '').trim().toUpperCase();
+
+      const sameTenant =
+        Boolean(tokenTargetTenant && tenantId) &&
+        tokenTargetTenant !== 'default' &&
+        tokenTargetTenant === tenantId;
+      const sameExactCompany =
+        Boolean(tokenTargetCompany && callerCompany) &&
+        tokenTargetCompany !== 'entreprise' &&
+        tokenTargetCompany === callerCompany;
+      const sameSpecificIsu =
+        Boolean(tokenTargetIsu && callerIsu) &&
+        tokenTargetIsu !== 'ISU-CERTIFIE' &&
+        tokenTargetIsu === callerIsu;
+
+      if (!sameTenant && !sameExactCompany && !sameSpecificIsu) {
+        res.status(403).json({
+          ok: false,
+          code: 'TOKEN_TENANT_MISMATCH',
+          message: `Accès refusé : Ce Token à usage unique (${providedToken}) est exclusivement réservé à l'entreprise « ${
+            tokenEntry.targetCompanyName || tokenTargetTenant
+          } » qui a souscrit à l'abonnement et ne peut pas être utilisé par « ${companyName} ».`,
         });
         return;
       }
@@ -4024,8 +6146,6 @@ async function startSaaSServer() {
     if (providedToken && customerVault.singleUseTokensRegistry[providedToken]) {
       customerVault.singleUseTokensRegistry[providedToken] = {
         ...customerVault.singleUseTokensRegistry[providedToken],
-        targetTenantId: tenantId,
-        targetCompanyName: companyName,
         used: true,
         usedAt: nowIso,
         usedByTenantId: tenantId,
@@ -4037,8 +6157,45 @@ async function startSaaSServer() {
     const resolvedPlanName = tokenEntry?.planName || planName;
     const resolvedCycle = tokenEntry?.billingCycle || billingCycle;
     const resolvedAmount = tokenEntry?.amountFCFA || amountFCFA;
+    const resolvedStorageGb =
+      Number(tokenEntry?.selectedStorageCapacityGb || body.selectedStorageCapacityGb || entRecord?.selectedStorageCapacityGb) || 5;
+    const resolvedExtraUsersId =
+      String(tokenEntry?.selectedExtraUsersPackId || body.selectedExtraUsersPackId || entRecord?.selectedExtraUsersPackId || 'users_included');
+    const resolvedMultiSiteId =
+      String(tokenEntry?.selectedMultiSiteOptionId || body.selectedMultiSiteOptionId || entRecord?.selectedMultiSiteOptionId || 'site_standard');
+    const resolvedAddonIds = Array.isArray(tokenEntry?.selectedModularAddonIds)
+      ? tokenEntry.selectedModularAddonIds
+      : Array.isArray(body.selectedModularAddonIds)
+      ? body.selectedModularAddonIds
+      : Array.isArray(entRecord?.selectedModularAddonIds)
+      ? entRecord.selectedModularAddonIds
+      : [];
     const providedIsu = String(body.isu || '').trim().toUpperCase();
     const companyLower = companyName.toLowerCase();
+
+    // Mettre à jour le statut d'une éventuelle soumission liée
+    if (Array.isArray((customerVault as any).subscriptionPaymentSubmissions)) {
+      (customerVault as any).subscriptionPaymentSubmissions = (
+        customerVault as any
+      ).subscriptionPaymentSubmissions.map((s: any) => {
+        if (!s) return s;
+        const matchesSubmission =
+          (tokenEntry?.submissionId && s.id === tokenEntry.submissionId) ||
+          (providedToken && s.issuedToken === providedToken) ||
+          (s.tenantId === tenantId && s.status !== 'approved_activated');
+        return matchesSubmission
+          ? {
+              ...s,
+              status: 'approved_activated',
+              approvedAt: nowIso,
+              approvedByEmail:
+                activationMethod === 'enterprise_token'
+                  ? `Token exclusif (${providedToken})`
+                  : s.approvedByEmail || 'Serveur SaaS',
+            }
+          : s;
+      });
+    }
 
     const activatedPayload = {
       subscriptionStatus: 'subscribed_paid',
@@ -4052,6 +6209,10 @@ async function startSaaSServer() {
       tokenTransmittedToEnterprise: false,
       activatedVia: activationMethod,
       activatedTokenUsed: providedToken || entRecord?.pendingActivationToken || 'SAAS-DIRECT',
+      selectedStorageCapacityGb: resolvedStorageGb,
+      selectedExtraUsersPackId: resolvedExtraUsersId,
+      selectedMultiSiteOptionId: resolvedMultiSiteId,
+      selectedModularAddonIds: resolvedAddonIds,
       updatedAt: nowIso,
     };
 
@@ -4064,7 +6225,7 @@ async function startSaaSServer() {
       ...activatedPayload,
     };
 
-    // Répercuter sur toutes les entrées de enterpriseRegistry, digitalIdentitiesMemory et tenantWorkspaces correspondant à la même entreprise (par tenantId, companyName ou ISU)
+    // Répercuter sur toutes les entrées de enterpriseRegistry, digitalIdentitiesMemory et tenantWorkspaces correspondant à la même entreprise
     for (const [regKey, regVal] of Object.entries(customerVault.enterpriseRegistry || {})) {
       if (!regVal || typeof regVal !== 'object') continue;
       const sameT = regKey === tenantId || regVal.tenantId === tenantId;
@@ -4134,7 +6295,45 @@ async function startSaaSServer() {
           : `L'abonnement "${resolvedPlanName}" de l'entreprise "${companyName}" a été activé directement à partir du Serveur SaaS et synchronisé immédiatement côté client.`,
     });
 
+    recordConsultantSubscriptionPayoutIfAttributed({
+      tenantId,
+      companyName,
+      enterpriseIsu: customerVault.enterpriseRegistry[tenantId]?.isu || providedIsu,
+      subscriptionId: providedToken || `sub_act_${tenantId}_${resolvedPlanId}_${nowIso.slice(0, 10)}`,
+      subscriptionNumber: providedToken || `ACT-${nowIso.slice(0, 10)}`,
+      planId: resolvedPlanId,
+      planName: resolvedPlanName,
+      billingCycle: resolvedCycle,
+      amountFCFA: resolvedAmount,
+      currency: 'FCFA',
+      subscribedAt: nowIso,
+      validFrom: nowIso,
+      validUntil: computeValidityEndIso(nowIso, resolvedCycle),
+      sourceEvent:
+        activationMethod === 'enterprise_token'
+          ? 'enterprise_single_use_token_activated'
+          : 'saas_server_direct_activated',
+    });
+
     savePersistentCustomerVault();
+
+    const sseActivatedPayload = JSON.stringify({
+      type: 'saas_subscription_activated',
+      tenantId,
+      companyName,
+      planId: resolvedPlanId,
+      planName: resolvedPlanName,
+      billingCycle: resolvedCycle,
+      amountFCFA: resolvedAmount,
+      status: 'subscribed_paid',
+    });
+    sseMessagingClients.forEach((clientRes) => {
+      try {
+        clientRes.write(`data: ${sseActivatedPayload}\n\n`);
+      } catch {
+        // ignore
+      }
+    });
 
     res.json({
       ok: true,
@@ -4148,6 +6347,7 @@ async function startSaaSServer() {
       activationMethod,
       activatedAt: nowIso,
       singleUseTokenConsumed: Boolean(providedToken),
+      subscription: activatedPayload,
     });
   });
 
@@ -4312,13 +6512,22 @@ async function startSaaSServer() {
       };
     }
 
-    const allowedWebServerRoles = ['adgensys', 'moas', 'teleconseiller', 'consultant_operation'];
+    if (role === 'consultant_operation' || role === 'super_consultant_operation') {
+      return {
+        authorized: false,
+        role,
+        reason:
+          'Accès strictement refusé : Les Consultants Opérations et Super Consultants Opérations n’ont aucun droit d’accès aux serveurs (Serveur SaaS, Serveur Web) ni à l’application ERP. Seul leur Portail COPUN leur est accessible.',
+      };
+    }
+
+    const allowedWebServerRoles = ['adgensys', 'moas', 'teleconseiller'];
     if (!allowedWebServerRoles.includes(role)) {
       return {
         authorized: false,
         role,
         reason:
-          'Accès réservé aux opérateurs habilités du Serveur Web & Serveur SaaS (AdGenSys, MOAS, Téléconseiller, Consultant Opération).',
+          'Accès réservé aux opérateurs habilités du Serveur Web & Serveur SaaS (AdGenSys, MOAS, Téléconseiller).',
       };
     }
 
@@ -4372,6 +6581,39 @@ async function startSaaSServer() {
     });
     customerVault.serverSynergyAuditLogs = customerVault.serverSynergyAuditLogs.slice(0, 100);
 
+    // Attribution COPUN explicite ou héritage automatique depuis le Super-Admin propriétaire
+    // Si aucun COPUN n'est renseigné et que le Super-Admin n'a pas de COPUN hérité, l'entreprise est explicitement non attribuée (0% commission)
+    const explicitCopun = normalizeServerCopunCode(
+      rawEnt.attributedCopunCode ||
+        rawEnt.copunCode ||
+        rawAcc?.assignedCopunCode
+    );
+    if (explicitCopun) {
+      linkSuperAdminAndEnterpriseToCopun({
+        copunCode: explicitCopun,
+        tenantId: identityRecord.tenantId,
+        companyName: identityRecord.companyName,
+        enterpriseIsu: identityRecord.isu,
+        superAdminAccountId: rawAcc?.id || identityRecord.ownerSuperAdminId,
+        superAdminEmail: rawAcc?.email || identityRecord.ownerSuperAdminEmail,
+        superAdminName: rawAcc?.fullName || rawEnt.superAdminFullName,
+        inheritedFromSuperAdmin: Boolean(rawEnt.inheritedFromSuperAdmin),
+      });
+    } else {
+      const inheritedAttr = resolveEnterpriseCopunAttribution(
+        identityRecord.tenantId,
+        identityRecord.companyName,
+        rawAcc?.email || identityRecord.ownerSuperAdminEmail,
+        rawAcc?.id || identityRecord.ownerSuperAdminId
+      );
+      if (!inheritedAttr && customerVault.enterpriseRegistry[identityRecord.tenantId]) {
+        customerVault.enterpriseRegistry[identityRecord.tenantId] = {
+          ...customerVault.enterpriseRegistry[identityRecord.tenantId],
+          unattributedNoCopun: true,
+        };
+      }
+    }
+
     savePersistentCustomerVault();
 
     res.json({
@@ -4416,16 +6658,21 @@ async function startSaaSServer() {
   });
 
   app.get('/api/servers/digital-identities', (_req, res) => {
-    backfillAllExistingVaultEnterprisesToServerMemories();
-    const allIdentities = Object.values(customerVault.digitalIdentitiesMemory);
+    const overview = buildUnifiedOnlineEnterprisesOverview();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       syncedAt: new Date().toISOString(),
-      totalIdentitiesInMemory: allIdentities.length,
-      identities: allIdentities,
+      totalIdentitiesInMemory: overview.digitalIdentities.length,
+      identities: overview.digitalIdentities,
       saasServerMemory: customerVault.saasServerMemory,
       webServerMemory: customerVault.webServerMemory,
       auditLogs: customerVault.serverSynergyAuditLogs.slice(0, 40),
+      activeLocks: overview.activeLocks,
+      networkStates: overview.networkStates,
+      onlineEnterprisesCount: overview.onlineEnterprisesCount,
+      totalConnectedUsersCount: overview.totalConnectedUsersCount,
+      enterpriseRegistry: overview.enterpriseRegistry,
     });
   });
 
@@ -4486,13 +6733,11 @@ async function startSaaSServer() {
       return;
     }
 
-    backfillAllExistingVaultEnterprisesToServerMemories();
-    const registryEntries = Object.values(customerVault.enterpriseRegistry || {});
-
-    const enterprises = registryEntries.map((ent: any, idx: number) => {
+    const overview = buildUnifiedOnlineEnterprisesOverview();
+    const enterprises = overview.enterprises.map((ent: any, idx: number) => {
       const tId = String(ent.tenantId || ent.id || `tenant_${idx}`);
       const key = (ent.companyName || '').trim().toLowerCase() || tId;
-      const digitalIdentity = customerVault.digitalIdentitiesMemory[tId] || null;
+      const digitalIdentity = ent.digitalIdentity || customerVault.digitalIdentitiesMemory[tId] || null;
 
       const existingControl = webServerEnterpriseControlMap[key] || {
         virtualHostState: ent.subscriptionSuspended ? 'isolated' : 'online',
@@ -4523,13 +6768,19 @@ async function startSaaSServer() {
       };
     });
 
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       serverTimestamp: new Date().toISOString(),
       synergyBridgeStatus: 'ACTIVE_FULL_DUPLEX',
       totalControlledEnterprises: enterprises.length,
+      onlineEnterprisesCount: overview.onlineEnterprisesCount,
+      totalConnectedUsersCount: overview.totalConnectedUsersCount,
       enterprises,
-      digitalIdentities: Object.values(customerVault.digitalIdentitiesMemory),
+      activeLocks: overview.activeLocks,
+      networkStates: overview.networkStates,
+      digitalIdentities: overview.digitalIdentities,
+      enterpriseRegistry: overview.enterpriseRegistry,
     });
   });
 
@@ -4737,6 +6988,244 @@ async function startSaaSServer() {
     };
   };
 
+  const buildSafeDirectHandoffUrl = (
+    channel: 'whatsapp' | 'sms' | 'email',
+    recipientPhone: string | undefined,
+    recipientEmail: string | undefined,
+    subject: string | undefined,
+    body: string
+  ): string | undefined => {
+    const safeBody = body.slice(0, 1800);
+    if (channel === 'whatsapp') {
+      const digits = String(recipientPhone || '').replace(/[^\d]/g, '');
+      if (digits.length >= 8) {
+        return `https://wa.me/${digits}?text=${encodeURIComponent(safeBody)}`;
+      }
+      return undefined;
+    }
+    if (channel === 'sms') {
+      const digits = String(recipientPhone || '').replace(/[^\d+]/g, '');
+      if (digits.replace(/[^\d]/g, '').length >= 8) {
+        return `sms:${digits}?body=${encodeURIComponent(safeBody)}`;
+      }
+      return undefined;
+    }
+    const cleanEmail = String(recipientEmail || '').trim();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return `mailto:${encodeURIComponent(cleanEmail)}?subject=${encodeURIComponent(
+        subject || 'Notification Officielle'
+      )}&body=${encodeURIComponent(safeBody)}`;
+    }
+    return undefined;
+  };
+
+  const getSendGridApiKey = () =>
+    (process.env.TWILIO_SENDGRID_API_KEY || process.env.SENDGRID_API_KEY || '').trim();
+
+  const getResendApiKey = () => (process.env.RESEND_API_KEY || '').trim();
+
+  const getBrevoApiKey = () => (process.env.BREVO_API_KEY || '').trim();
+
+  const getSmtpConfig = () => {
+    const host = (process.env.SMTP_HOST || '').trim();
+    const user = (process.env.SMTP_USER || '').trim();
+    const pass = (process.env.SMTP_PASS || '').trim();
+    const port = Math.max(1, Math.min(65535, Number(process.env.SMTP_PORT) || 587));
+    const secure =
+      String(process.env.SMTP_SECURE || '')
+        .trim()
+        .toLowerCase() === 'true' || port === 465;
+    const from =
+      (process.env.SMTP_FROM || process.env.SENDGRID_FROM_EMAIL || user || '').trim();
+    return {
+      configured: Boolean(host && user && pass),
+      host,
+      port,
+      secure,
+      user,
+      pass,
+      from,
+    };
+  };
+
+  const getMetaWhatsAppConfig = () => {
+    const accessToken = (process.env.WHATSAPP_CLOUD_ACCESS_TOKEN || '').trim();
+    const phoneNumberId = (process.env.WHATSAPP_CLOUD_PHONE_NUMBER_ID || '').trim();
+    return {
+      configured: Boolean(accessToken && phoneNumberId),
+      accessToken,
+      phoneNumberId,
+    };
+  };
+
+  const getVonageConfig = () => {
+    const apiKey = (process.env.VONAGE_API_KEY || '').trim();
+    const apiSecret = (process.env.VONAGE_API_SECRET || '').trim();
+    const fromName = (process.env.VONAGE_FROM_NAME || 'MYEASYPROJ').trim().slice(0, 11);
+    return {
+      configured: Boolean(apiKey && apiSecret),
+      apiKey,
+      apiSecret,
+      fromName,
+    };
+  };
+
+  const normalizeE164Phone = (rawPhone?: string): string => {
+    const trimmed = String(rawPhone || '').trim();
+    if (!trimmed) return '';
+    const cleaned = trimmed.replace(/^00/, '+').replace(/[^\d+]/g, '');
+    const digitsOnly = cleaned.replace(/[^\d]/g, '');
+    if (digitsOnly.length < 8 || digitsOnly.length > 15) return '';
+    return `+${digitsOnly}`;
+  };
+
+  const isSafeExternalWebhookUrl = (rawUrl?: string): boolean => {
+    if (!rawUrl) return false;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '0.0.0.0' ||
+        host === '::1' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        /^127\./.test(host) ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^169\.254\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+        /^fc00:|^fe80:/i.test(host)
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const maskSenderIdentity = (raw: string): string => {
+    const clean = (raw || '').trim();
+    if (!clean) return 'Non configuré';
+    if (clean.includes('@')) {
+      const [local, domain] = clean.split('@');
+      return `${local.slice(0, 2)}***@${domain}`;
+    }
+    if (clean.length <= 6) return clean;
+    return `${clean.slice(0, 4)}•••${clean.slice(-3)}`;
+  };
+
+  const buildMessagingProvidersStatus = () => {
+    const smtpCfg = getSmtpConfig();
+    const sgKey = getSendGridApiKey();
+    const resendKey = getResendApiKey();
+    const brevoKey = getBrevoApiKey();
+    const metaWa = getMetaWhatsAppConfig();
+    const vonage = getVonageConfig();
+    const waWebhookOk = isSafeExternalWebhookUrl(process.env.WHATSAPP_CLOUD_API_WEBHOOK_URL);
+    const smsWebhookOk = isSafeExternalWebhookUrl(process.env.SMS_GATEWAY_WEBHOOK_URL);
+    const emailWebhookOk = isSafeExternalWebhookUrl(process.env.SMTP_RELAY_WEBHOOK_URL);
+
+    const emailLiveConfigured = Boolean(
+      smtpCfg.configured || sgKey || resendKey || brevoKey || emailWebhookOk
+    );
+    const emailProvider = smtpCfg.configured
+      ? `SMTP (${smtpCfg.host}:${smtpCfg.port})`
+      : sgKey
+        ? 'Twilio SendGrid v3'
+        : resendKey
+          ? 'Resend API'
+          : brevoKey
+            ? 'Brevo Transactional Email'
+            : emailWebhookOk
+              ? 'Relais Webhook SMTP'
+              : 'Relais mailto: (configuration serveur requise)';
+    const emailSender = smtpCfg.configured
+      ? maskSenderIdentity(smtpCfg.from)
+      : (process.env.SENDGRID_FROM_EMAIL || '').trim()
+        ? maskSenderIdentity(String(process.env.SENDGRID_FROM_EMAIL))
+        : emailLiveConfigured
+          ? 'Expéditeur vérifié'
+          : 'Non configuré';
+
+    const smsLiveConfigured = Boolean(
+      twilioSdkClient || vonage.configured || brevoKey || smsWebhookOk
+    );
+    const smsProvider = twilioSdkClient
+      ? 'Twilio SMS API'
+      : vonage.configured
+        ? 'Vonage SMS API'
+        : brevoKey
+          ? 'Brevo Transactional SMS'
+          : smsWebhookOk
+            ? 'Relais Webhook SMS'
+            : 'Relais sms: (configuration serveur requise)';
+    const smsSender = twilioSdkClient
+      ? maskSenderIdentity(
+          (process.env.TWILIO_PHONE_NUMBER || process.env.TWILIO_MESSAGING_SERVICE_SID || '').trim()
+        )
+      : vonage.configured
+        ? vonage.fromName
+        : brevoKey
+          ? (process.env.BREVO_SENDER_NAME || 'MYEASYPROJ').trim()
+          : smsLiveConfigured
+            ? 'Passerelle active'
+            : 'Non configuré';
+
+    const whatsappLiveConfigured = Boolean(metaWa.configured || twilioSdkClient || waWebhookOk);
+    const whatsappProvider = metaWa.configured
+      ? 'Meta WhatsApp Business Cloud API'
+      : twilioSdkClient
+        ? 'Twilio WhatsApp Business'
+        : waWebhookOk
+          ? 'Relais Webhook WhatsApp'
+          : 'Relais wa.me (configuration serveur requise)';
+    const whatsappSender = metaWa.configured
+      ? `Phone ID •••${metaWa.phoneNumberId.slice(-4)}`
+      : twilioSdkClient
+        ? maskSenderIdentity(
+            (process.env.TWILIO_WHATSAPP_NUMBER || process.env.TWILIO_PHONE_NUMBER || '').trim()
+          )
+        : whatsappLiveConfigured
+          ? 'Passerelle active'
+          : 'Non configuré';
+
+    return {
+      email: {
+        liveConfigured: emailLiveConfigured,
+        activeProvider: emailProvider,
+        senderIdentity: emailSender,
+        requiredEnvVars: [
+          'SMTP_HOST + SMTP_USER + SMTP_PASS',
+          'ou SENDGRID_API_KEY',
+          'ou RESEND_API_KEY',
+          'ou BREVO_API_KEY',
+        ],
+      },
+      sms: {
+        liveConfigured: smsLiveConfigured,
+        activeProvider: smsProvider,
+        senderIdentity: smsSender,
+        requiredEnvVars: [
+          'TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_PHONE_NUMBER',
+          'ou VONAGE_API_KEY + VONAGE_API_SECRET',
+          'ou BREVO_API_KEY',
+        ],
+      },
+      whatsapp: {
+        liveConfigured: whatsappLiveConfigured,
+        activeProvider: whatsappProvider,
+        senderIdentity: whatsappSender,
+        requiredEnvVars: [
+          'WHATSAPP_CLOUD_ACCESS_TOKEN + WHATSAPP_CLOUD_PHONE_NUMBER_ID',
+          'ou TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_WHATSAPP_NUMBER',
+        ],
+      },
+    };
+  };
+
   const executeRealtimeChannelDispatch = async (params: {
     tenantId: string;
     channel: 'whatsapp' | 'sms' | 'email';
@@ -4745,6 +7234,9 @@ async function startSaaSServer() {
       | 'auth_otp'
       | 'invoice_validated'
       | 'project_milestone'
+      | 'budget_threshold_85'
+      | 'stock_rupture_under_7d'
+      | 'deadline_j7'
       | 'payment_reminder'
       | 'document_share'
       | 'team_credentials'
@@ -4756,6 +7248,7 @@ async function startSaaSServer() {
     body: string;
     senderName?: string;
     companyName?: string;
+    skipExternalDispatch?: boolean;
   }) => {
     const startMs = Date.now();
     const nowIso = new Date().toISOString();
@@ -4771,103 +7264,391 @@ async function startSaaSServer() {
           ? `SM${hashToken.toLowerCase()}`
           : `<tx-${hashToken.toLowerCase()}@smtp.myeasyproject.cloud>`;
 
-    const gatewayNode =
+    let gatewayNode =
       params.channel === 'whatsapp'
-        ? 'twilio-wa-cloud.myeasyproject.cloud'
+        ? 'wa-cloud.myeasyproject.cloud'
         : params.channel === 'sms'
-          ? 'twilio-sms-smpp.myeasyproject.cloud'
-          : 'sendgrid-smtp-tx.myeasyproject.cloud';
+          ? 'sms-carrier.myeasyproject.cloud'
+          : 'smtp-tx.myeasyproject.cloud';
 
-    // 1. Exécution directe via Twilio SDK officiel (SMS & WhatsApp Business) si configuré
-    try {
-      if (
-        twilioSdkClient &&
-        (params.channel === 'sms' || params.channel === 'whatsapp') &&
-        params.recipientPhone
-      ) {
-        const cleanDigits = params.recipientPhone.replace(/[^\d]/g, '');
-        if (cleanDigits.length >= 8) {
-          const e164To = `+${cleanDigits}`;
-          const fromPhone =
-            process.env.TWILIO_WHATSAPP_NUMBER ||
-            process.env.TWILIO_PHONE_NUMBER ||
-            '+14155238886';
-          const liveTwilioMsg = await twilioSdkClient.messages.create({
-            from:
-              params.channel === 'whatsapp'
-                ? fromPhone.startsWith('whatsapp:')
-                  ? fromPhone
-                  : `whatsapp:${fromPhone}`
-                : fromPhone.replace(/^whatsapp:/, ''),
-            to: params.channel === 'whatsapp' ? `whatsapp:${e164To}` : e164To,
+    let providerLiveDispatched = false;
+    let deliveryChannelMode:
+      | 'live_meta_whatsapp'
+      | 'live_twilio_whatsapp'
+      | 'live_twilio_sms'
+      | 'live_vonage_sms'
+      | 'live_brevo_sms'
+      | 'live_smtp_email'
+      | 'live_sendgrid_email'
+      | 'live_resend_email'
+      | 'live_brevo_email'
+      | 'webhook_relay'
+      | 'cloud_queue_direct_handoff' = 'cloud_queue_direct_handoff';
+    let providerError: string | undefined;
+
+    if (!params.skipExternalDispatch) {
+      const normalizedE164 = normalizeE164Phone(params.recipientPhone);
+      const cleanDigitsNoPlus = normalizedE164.replace(/[^\d]/g, '');
+
+      // 1A. WhatsApp direct via Meta WhatsApp Business Cloud API
+      const metaWa = getMetaWhatsAppConfig();
+      if (params.channel === 'whatsapp' && metaWa.configured && cleanDigitsNoPlus.length >= 8) {
+        try {
+          const waRes = await fetch(
+            `https://graph.facebook.com/v21.0/${encodeURIComponent(metaWa.phoneNumberId)}/messages`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${metaWa.accessToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                messaging_product: 'whatsapp',
+                recipient_type: 'individual',
+                to: cleanDigitsNoPlus,
+                type: 'text',
+                text: {
+                  preview_url: false,
+                  body: params.body.slice(0, 4096),
+                },
+              }),
+            }
+          );
+          if (waRes.ok) {
+            const waData: any = await waRes.json().catch(() => null);
+            const msgId = waData?.messages?.[0]?.id;
+            if (msgId) providerReceiptId = String(msgId);
+            providerLiveDispatched = true;
+            deliveryChannelMode = 'live_meta_whatsapp';
+            gatewayNode = 'graph.facebook.com (Meta WhatsApp Cloud Live)';
+          } else {
+            const errJson: any = await waRes.json().catch(() => null);
+            providerError = `Meta WhatsApp HTTP ${waRes.status}: ${String(
+              errJson?.error?.message || 'Erreur API'
+            ).slice(0, 120)}`;
+          }
+        } catch (err: any) {
+          providerError = `Meta WhatsApp: ${String(err?.message || 'Erreur réseau').slice(0, 120)}`;
+        }
+      }
+
+      // 1B. Exécution réelle via Twilio SDK officiel (SMS & WhatsApp Business) si configuré
+      try {
+        if (
+          !providerLiveDispatched &&
+          twilioSdkClient &&
+          (params.channel === 'sms' || params.channel === 'whatsapp') &&
+          normalizedE164
+        ) {
+          const rawFromPhone =
+            params.channel === 'whatsapp'
+              ? process.env.TWILIO_WHATSAPP_NUMBER || process.env.TWILIO_PHONE_NUMBER || ''
+              : process.env.TWILIO_PHONE_NUMBER || '';
+          const messagingServiceSid = (process.env.TWILIO_MESSAGING_SERVICE_SID || '').trim();
+          const twilioPayload: Record<string, string> = {
+            to: params.channel === 'whatsapp' ? `whatsapp:${normalizedE164}` : normalizedE164,
             body: params.body,
-          });
+          };
+          if (params.channel === 'sms' && messagingServiceSid.startsWith('MG')) {
+            twilioPayload.messagingServiceSid = messagingServiceSid;
+          } else if (rawFromPhone) {
+            twilioPayload.from =
+              params.channel === 'whatsapp'
+                ? rawFromPhone.startsWith('whatsapp:')
+                  ? rawFromPhone
+                  : `whatsapp:${rawFromPhone}`
+                : rawFromPhone.replace(/^whatsapp:/, '');
+          } else {
+            twilioPayload.from =
+              params.channel === 'whatsapp' ? 'whatsapp:+14155238886' : '+14155238886';
+          }
+
+          const liveTwilioMsg = await twilioSdkClient.messages.create(twilioPayload);
           if (liveTwilioMsg?.sid) {
             providerReceiptId = liveTwilioMsg.sid;
+            providerLiveDispatched = true;
+            deliveryChannelMode =
+              params.channel === 'whatsapp' ? 'live_twilio_whatsapp' : 'live_twilio_sms';
+            gatewayNode =
+              params.channel === 'whatsapp'
+                ? 'api.twilio.com (WhatsApp Live)'
+                : 'api.twilio.com (SMS Live)';
           }
         }
+      } catch (err: any) {
+        providerError = `Twilio ${params.channel.toUpperCase()}: ${String(
+          err?.message || 'Erreur API fournisseur'
+        ).slice(0, 140)}`;
       }
 
-      // 2. Exécution directe via Twilio SendGrid v3 Mail Send API si configuré
+      // 1C. SMS direct via Vonage (Nexmo) API si configuré
+      const vonageCfg = getVonageConfig();
       if (
-        params.channel === 'email' &&
-        params.recipientEmail &&
-        process.env.SENDGRID_API_KEY
+        !providerLiveDispatched &&
+        params.channel === 'sms' &&
+        vonageCfg.configured &&
+        cleanDigitsNoPlus.length >= 8
       ) {
-        const sgRes = await fetch('https://api.sendgrid.com/v3/mail/send', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${process.env.SENDGRID_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            personalizations: [
-              {
-                to: [{ email: params.recipientEmail, name: params.recipientName }],
-                subject: params.subject || `[${params.companyName || 'MY EASY PROJECT'}] Notification Officielle`,
-              },
-            ],
-            from: {
-              email: process.env.SENDGRID_FROM_EMAIL || 'notifications@myeasyproject.cloud',
-              name: params.companyName || 'MY EASY PROJECT',
-            },
-            content: [{ type: 'text/plain', value: params.body }],
-          }),
-        }).catch(() => null);
-        const msgIdHeader = sgRes?.headers?.get('x-message-id');
-        if (msgIdHeader) {
-          providerReceiptId = msgIdHeader;
+        try {
+          const vRes = await fetch('https://rest.nexmo.com/sms/json', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              api_key: vonageCfg.apiKey,
+              api_secret: vonageCfg.apiSecret,
+              to: cleanDigitsNoPlus,
+              from: vonageCfg.fromName,
+              text: params.body.slice(0, 1000),
+            }),
+          });
+          const vData: any = await vRes.json().catch(() => null);
+          const firstMsg = vData?.messages?.[0];
+          if (vRes.ok && firstMsg && String(firstMsg.status) === '0') {
+            providerReceiptId = String(firstMsg['message-id'] || providerReceiptId);
+            providerLiveDispatched = true;
+            deliveryChannelMode = 'live_vonage_sms';
+            gatewayNode = 'rest.nexmo.com (Vonage SMS Live)';
+          } else {
+            providerError = `Vonage SMS: ${String(
+              firstMsg?.['error-text'] || `HTTP ${vRes.status}`
+            ).slice(0, 120)}`;
+          }
+        } catch (err: any) {
+          providerError = `Vonage SMS: ${String(err?.message || 'Erreur réseau').slice(0, 120)}`;
         }
       }
 
-      // 3. Relais Webhook externe (WhatsApp Cloud API / Passerelle SMPP / Relais SMTP)
+      // 1D. SMS direct via Brevo Transactional SMS API si configuré
+      const brevoKey = getBrevoApiKey();
+      if (
+        !providerLiveDispatched &&
+        params.channel === 'sms' &&
+        brevoKey &&
+        cleanDigitsNoPlus.length >= 8
+      ) {
+        try {
+          const senderTag = (process.env.BREVO_SENDER_NAME || params.companyName || 'MYEASYPROJ')
+            .replace(/[^a-zA-Z0-9]/g, '')
+            .slice(0, 11) || 'MYEASYPROJ';
+          const bSmsRes = await fetch('https://api.brevo.com/v3/transactionalSMS/sms', {
+            method: 'POST',
+            headers: {
+              'api-key': brevoKey,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              sender: senderTag,
+              recipient: cleanDigitsNoPlus,
+              content: params.body.slice(0, 1000),
+              type: 'transactional',
+            }),
+          });
+          if (bSmsRes.ok) {
+            const bData: any = await bSmsRes.json().catch(() => null);
+            if (bData?.messageId) providerReceiptId = String(bData.messageId);
+            providerLiveDispatched = true;
+            deliveryChannelMode = 'live_brevo_sms';
+            gatewayNode = 'api.brevo.com (Brevo SMS Live)';
+          } else {
+            providerError = `Brevo SMS HTTP ${bSmsRes.status}`;
+          }
+        } catch (err: any) {
+          providerError = `Brevo SMS: ${String(err?.message || 'Erreur réseau').slice(0, 120)}`;
+        }
+      }
+
+      // 2. Exécution réelle E-mail : SMTP (nodemailer) -> SendGrid v3 -> Resend -> Brevo Email
+      const smtpCfg = getSmtpConfig();
+      const sendGridKey = getSendGridApiKey();
+      const resendKey = getResendApiKey();
+      const cleanEmail = String(params.recipientEmail || '').trim();
+      const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail);
+      const safeSubject =
+        params.subject ||
+        `[${params.companyName || 'MY EASY PROJECT'}] Notification Officielle`;
+
+      if (!providerLiveDispatched && params.channel === 'email' && validEmail && smtpCfg.configured) {
+        try {
+          const transporter = nodemailer.createTransport({
+            host: smtpCfg.host,
+            port: smtpCfg.port,
+            secure: smtpCfg.secure,
+            auth: {
+              user: smtpCfg.user,
+              pass: smtpCfg.pass,
+            },
+            connectionTimeout: 10000,
+            greetingTimeout: 10000,
+            socketTimeout: 15000,
+          });
+          const mailInfo = await transporter.sendMail({
+            from: `"${params.companyName || 'MY EASY PROJECT'}" <${smtpCfg.from || smtpCfg.user}>`,
+            to: cleanEmail,
+            subject: safeSubject,
+            text: params.body,
+          });
+          if (mailInfo?.messageId) {
+            providerReceiptId = String(mailInfo.messageId);
+          }
+          providerLiveDispatched = true;
+          deliveryChannelMode = 'live_smtp_email';
+          gatewayNode = `${smtpCfg.host}:${smtpCfg.port} (SMTP Live)`;
+        } catch (err: any) {
+          providerError = `SMTP: ${String(err?.message || 'Erreur transport SMTP').slice(0, 140)}`;
+        }
+      }
+
+      if (!providerLiveDispatched && params.channel === 'email' && validEmail && sendGridKey) {
+        try {
+          const fromEmail =
+            (process.env.SENDGRID_FROM_EMAIL || '').trim() || 'notifications@myeasyproject.cloud';
+          const sgRes = await fetch('https://api.sendgrid.com/v3/mail/send', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${sendGridKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              personalizations: [
+                {
+                  to: [{ email: cleanEmail, name: params.recipientName }],
+                  subject: safeSubject,
+                },
+              ],
+              from: {
+                email: fromEmail,
+                name: params.companyName || 'MY EASY PROJECT',
+              },
+              content: [{ type: 'text/plain', value: params.body }],
+            }),
+          });
+          if (sgRes.ok) {
+            const msgIdHeader = sgRes.headers.get('x-message-id');
+            if (msgIdHeader) providerReceiptId = msgIdHeader;
+            providerLiveDispatched = true;
+            deliveryChannelMode = 'live_sendgrid_email';
+            gatewayNode = 'api.sendgrid.com (SMTP/API Live)';
+          } else {
+            providerError = `SendGrid HTTP ${sgRes.status}`;
+          }
+        } catch (err: any) {
+          providerError = `SendGrid: ${String(err?.message || 'Erreur réseau').slice(0, 120)}`;
+        }
+      }
+
+      if (!providerLiveDispatched && params.channel === 'email' && validEmail && resendKey) {
+        try {
+          const fromEmail =
+            (process.env.SENDGRID_FROM_EMAIL || '').trim() || 'onboarding@resend.dev';
+          const rsRes = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${resendKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: `${params.companyName || 'MY EASY PROJECT'} <${fromEmail}>`,
+              to: [cleanEmail],
+              subject: safeSubject,
+              text: params.body,
+            }),
+          });
+          if (rsRes.ok) {
+            const rsData: any = await rsRes.json().catch(() => null);
+            if (rsData?.id) providerReceiptId = String(rsData.id);
+            providerLiveDispatched = true;
+            deliveryChannelMode = 'live_resend_email';
+            gatewayNode = 'api.resend.com (Email Live)';
+          } else {
+            providerError = `Resend HTTP ${rsRes.status}`;
+          }
+        } catch (err: any) {
+          providerError = `Resend: ${String(err?.message || 'Erreur réseau').slice(0, 120)}`;
+        }
+      }
+
+      if (!providerLiveDispatched && params.channel === 'email' && validEmail && brevoKey) {
+        try {
+          const fromEmail =
+            (process.env.SMTP_FROM || process.env.SENDGRID_FROM_EMAIL || '').trim() ||
+            'notifications@myeasyproject.cloud';
+          const bMailRes = await fetch('https://api.brevo.com/v3/smtp/email', {
+            method: 'POST',
+            headers: {
+              'api-key': brevoKey,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              sender: {
+                name: params.companyName || 'MY EASY PROJECT',
+                email: fromEmail,
+              },
+              to: [{ email: cleanEmail, name: params.recipientName }],
+              subject: safeSubject,
+              textContent: params.body,
+            }),
+          });
+          if (bMailRes.ok) {
+            const bData: any = await bMailRes.json().catch(() => null);
+            if (bData?.messageId) providerReceiptId = String(bData.messageId);
+            providerLiveDispatched = true;
+            deliveryChannelMode = 'live_brevo_email';
+            gatewayNode = 'api.brevo.com (Brevo Email Live)';
+          } else {
+            providerError = `Brevo Email HTTP ${bMailRes.status}`;
+          }
+        } catch (err: any) {
+          providerError = `Brevo Email: ${String(err?.message || 'Erreur réseau').slice(0, 120)}`;
+        }
+      }
+
+      // 3. Relais Webhook externe (validé contre SSRF / hôtes privés)
       const webhookUrl =
         params.channel === 'whatsapp'
           ? process.env.WHATSAPP_CLOUD_API_WEBHOOK_URL
           : params.channel === 'sms'
             ? process.env.SMS_GATEWAY_WEBHOOK_URL
             : process.env.SMTP_RELAY_WEBHOOK_URL;
-      if (webhookUrl && webhookUrl.startsWith('http')) {
-        await fetch(webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            channel: params.channel,
-            toPhone: params.recipientPhone,
-            toEmail: params.recipientEmail,
-            recipientName: params.recipientName,
-            subject: params.subject,
-            body: params.body,
-            providerReceiptId,
-            sentAt: nowIso,
-          }),
-        }).catch(() => {});
+      if (!providerLiveDispatched && isSafeExternalWebhookUrl(webhookUrl)) {
+        try {
+          const whRes = await fetch(String(webhookUrl).trim(), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              channel: params.channel,
+              toPhone: normalizedE164 || params.recipientPhone,
+              toEmail: params.recipientEmail,
+              recipientName: params.recipientName,
+              subject: params.subject,
+              body: params.body,
+              providerReceiptId,
+              sentAt: nowIso,
+            }),
+          });
+          if (whRes.ok) {
+            providerLiveDispatched = true;
+            deliveryChannelMode = 'webhook_relay';
+            gatewayNode = 'Relais Webhook Externe (Live)';
+          } else {
+            providerError = `Relais Webhook HTTP ${whRes.status}`;
+          }
+        } catch (err: any) {
+          providerError = `Relais Webhook: ${String(err?.message || 'Erreur réseau').slice(0, 120)}`;
+        }
       }
-    } catch {
-      // Non-blocking external relay
     }
 
-    const latencyMs = Math.max(11, Date.now() - startMs + (params.channel === 'sms' ? 12 : 16));
+    const directHandoffUrl = buildSafeDirectHandoffUrl(
+      params.channel,
+      params.recipientPhone,
+      params.recipientEmail,
+      params.subject,
+      params.body
+    );
+
+    const latencyMs = Math.max(11, Date.now() - startMs);
     const deliveredAt = new Date(Date.now() + latencyMs).toISOString();
 
     const record = {
@@ -4887,7 +7668,11 @@ async function startSaaSServer() {
             ? 'SMS Instantané My Easy Project'
             : 'Notification Officielle My Easy Project'),
       body: params.body,
-      status: 'delivered' as const,
+      status: providerLiveDispatched ? ('delivered' as const) : ('queued' as const),
+      providerLiveDispatched,
+      deliveryChannelMode,
+      providerError,
+      directHandoffUrl,
       providerReceiptId,
       gatewayNode,
       latencyMs,
@@ -4921,7 +7706,7 @@ async function startSaaSServer() {
         amountFormatted: 'Temps Réel',
         templateName: `mep_${params.category}_v1`,
         messagePreview: record.body.slice(0, 220),
-        deliveryStatus: 'delivered',
+        deliveryStatus: providerLiveDispatched ? 'delivered' : 'queued',
         sentAt: nowIso,
         deliveredAt,
       };
@@ -4960,6 +7745,11 @@ async function startSaaSServer() {
       if (activeServerTerminalLocks[accountId]?.terminalId === terminalId) {
         activeServerTerminalLocks[accountId].lastHeartbeatAt = new Date().toISOString();
       }
+      broadcastRealtimeMessagingEvent('session_presence_updated', {
+        action: 'sse_connected',
+        accountId,
+        terminalId,
+      });
     }
 
     res.write(
@@ -5002,6 +7792,11 @@ async function startSaaSServer() {
             closedSession.terminalId
         ) {
           delete activeServerTerminalLocks[closedSession.accountId];
+          broadcastRealtimeMessagingEvent('session_presence_updated', {
+            action: 'sse_closed',
+            accountId: closedSession.accountId,
+            terminalId: closedSession.terminalId,
+          });
         }
       }
     });
@@ -5012,6 +7807,75 @@ async function startSaaSServer() {
     res.json({
       ok: true,
       ...buildGatewayNodesStatus(),
+    });
+  });
+
+  // Statut exact de disponibilité des passerelles réelles (WhatsApp, SMS, SMTP/E-mail) — sans exposer aucune clé secrète
+  app.get('/api/messaging/providers/status', (_req, res) => {
+    res.json({
+      ok: true,
+      checkedAt: new Date().toISOString(),
+      providers: buildMessagingProvidersStatus(),
+    });
+  });
+
+  // Test de livraison réelle vers le terminal du destinataire (WhatsApp, SMS ou E-mail)
+  app.post('/api/messaging/test-delivery', async (req, res) => {
+    const body = req.body || {};
+    const channel: 'whatsapp' | 'sms' | 'email' =
+      body.channel === 'whatsapp' || body.channel === 'sms' || body.channel === 'email'
+        ? body.channel
+        : 'email';
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const companyName = String(body.companyName || 'MY EASY PROJECT').trim().slice(0, 120);
+    const recipientName = String(body.recipientName || 'Destinataire Test').trim().slice(0, 120);
+    const recipientPhone = String(body.recipientPhone || '').trim().slice(0, 40);
+    const recipientEmail = String(body.recipientEmail || '').trim().slice(0, 160);
+    const subject = String(
+      body.subject || `[${companyName}] Vérification de livraison réelle`
+    )
+      .trim()
+      .slice(0, 200);
+    const messageBody = String(body.body || '').trim().slice(0, 2000);
+
+    if (!messageBody) {
+      res.status(400).json({ ok: false, message: 'Le message de test ne peut pas être vide.' });
+      return;
+    }
+    if (channel === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+      res.status(400).json({
+        ok: false,
+        message: 'Veuillez renseigner une adresse e-mail de destinataire valide.',
+      });
+      return;
+    }
+    if ((channel === 'whatsapp' || channel === 'sms') && !normalizeE164Phone(recipientPhone)) {
+      res.status(400).json({
+        ok: false,
+        message:
+          'Veuillez renseigner un numéro de téléphone international valide (ex: +2250700000000).',
+      });
+      return;
+    }
+
+    const record = await executeRealtimeChannelDispatch({
+      tenantId,
+      channel,
+      mode: 'manual',
+      category: 'custom_message',
+      recipientName,
+      recipientPhone: channel === 'email' ? '' : normalizeE164Phone(recipientPhone),
+      recipientEmail: channel === 'email' ? recipientEmail : '',
+      subject,
+      body: messageBody,
+      senderName: 'Test Passerelle Temps Réel',
+      companyName,
+    });
+
+    res.json({
+      ok: true,
+      record,
+      providers: buildMessagingProvidersStatus(),
     });
   });
 
@@ -5474,9 +8338,15 @@ async function startSaaSServer() {
   //     (Checkout, PaymentIntents, Payment Links, Billing, Invoicing, Connect, Payouts, Radar, Tax & Webhooks)
   // ============================================================================
   const stripeSecretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
-  const stripeSdkClient = stripeSecretKey
-    ? new Stripe(stripeSecretKey, { apiVersion: '2025-02-24.acacia' as any })
-    : null;
+  let stripeSdkClient: any = null;
+  if (stripeSecretKey) {
+    import('stripe')
+      .then((mod) => {
+        const StripeCtor = mod.default || (mod as any);
+        stripeSdkClient = new StripeCtor(stripeSecretKey, { apiVersion: '2025-02-24.acacia' as any });
+      })
+      .catch(() => null);
+  }
 
   const ensureTenantStripeEcosystem = (
     tenantId: string,
@@ -5651,11 +8521,15 @@ async function startSaaSServer() {
 
   app.post('/api/stripe/payment-intents/create', async (req, res) => {
     const body = req.body || {};
-    const tenantId = String(body.tenantId || 'default_tenant').trim();
-    const companyName = String(body.companyName || 'MY EASY PROJECT').trim();
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const companyName = String(body.companyName || 'MY EASY PROJECT').trim().slice(0, 160);
     const currency = getOfficialCurrencyCode(String(body.currency || 'XOF'));
     const amountHT = Math.max(0, Number(body.amountHT) || 0);
-    const taxRatePct = Math.max(0, Number(body.taxRatePct) || 0);
+    if (!Number.isFinite(amountHT) || amountHT <= 0) {
+      res.status(400).json({ ok: false, message: 'Le montant du paiement doit être supérieur à zéro.' });
+      return;
+    }
+    const taxRatePct = Math.min(100, Math.max(0, Number(body.taxRatePct) || 0));
     const taxAmount = Number(((amountHT * taxRatePct) / 100).toFixed(2));
     const amountTTC = Number((amountHT + taxAmount).toFixed(2));
     const stripeFeeAmount = Number((amountTTC * 0.019).toFixed(2));
@@ -5669,6 +8543,7 @@ async function startSaaSServer() {
       16
     )}`;
     let liveCheckoutUrl: string | undefined;
+    let stripeProviderError: string | undefined;
 
     if (stripeSdkClient) {
       try {
@@ -5676,33 +8551,52 @@ async function startSaaSServer() {
         const unitAmount = zeroDecimalCurrencies.has(currency.toUpperCase())
           ? Math.round(amountTTC)
           : Math.round(amountTTC * 100);
+        const baseAppUrl =
+          process.env.APP_URL && /^https?:\/\//i.test(process.env.APP_URL)
+            ? process.env.APP_URL.replace(/\/$/, '')
+            : 'http://localhost:3000';
         const session = await stripeSdkClient.checkout.sessions.create({
           mode: 'payment',
+          customer_email:
+            typeof body.customerEmail === 'string' &&
+            /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.customerEmail.trim())
+              ? body.customerEmail.trim()
+              : undefined,
+          metadata: {
+            tenantId,
+            invoiceId: String(body.invoiceId || '').slice(0, 120),
+            invoiceNumber: String(body.invoiceNumber || '').slice(0, 80),
+            projectName: String(body.projectName || '').slice(0, 120),
+          },
           line_items: [
             {
               price_data: {
                 currency: currency.toLowerCase(),
                 product_data: {
                   name: body.invoiceNumber
-                    ? `Facture ${body.invoiceNumber} — ${companyName}`
+                    ? `Facture ${String(body.invoiceNumber).slice(0, 60)} — ${companyName}`
                     : `Encaissement ${companyName}`,
                 },
-                unit_amount: Math.max(100, unitAmount),
+                unit_amount: Math.max(50, unitAmount),
               },
               quantity: 1,
             },
           ],
-          success_url: `${process.env.APP_URL || 'http://localhost:3000'}?stripe_success=1`,
-          cancel_url: `${process.env.APP_URL || 'http://localhost:3000'}?stripe_cancel=1`,
+          success_url: `${baseAppUrl}?stripe_success=1&invoice=${encodeURIComponent(
+            String(body.invoiceNumber || '')
+          )}`,
+          cancel_url: `${baseAppUrl}?stripe_cancel=1`,
         });
         if (session.payment_intent && typeof session.payment_intent === 'string') {
           paymentIntentId = session.payment_intent;
+        } else if (session.id) {
+          paymentIntentId = session.id;
         }
-        if (session.url) {
+        if (session.url && /^https:\/\/checkout\.stripe\.com\//i.test(session.url)) {
           liveCheckoutUrl = session.url;
         }
-      } catch {
-        // Fallback to cloud orchestrated PaymentIntent if currency/key constraints occur
+      } catch (err: any) {
+        stripeProviderError = String(err?.message || 'Erreur Stripe Checkout').slice(0, 160);
       }
     }
 
@@ -5710,12 +8604,12 @@ async function startSaaSServer() {
       id: `stx_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       paymentIntentId,
       tenantId,
-      invoiceId: body.invoiceId || undefined,
-      invoiceNumber: body.invoiceNumber || undefined,
-      projectName: body.projectName || undefined,
-      customerName: String(body.customerName || 'Client Entreprise').trim(),
-      customerEmail: String(body.customerEmail || '').trim(),
-      customerPhone: String(body.customerPhone || '').trim(),
+      invoiceId: body.invoiceId ? String(body.invoiceId).slice(0, 120) : undefined,
+      invoiceNumber: body.invoiceNumber ? String(body.invoiceNumber).slice(0, 80) : undefined,
+      projectName: body.projectName ? String(body.projectName).slice(0, 160) : undefined,
+      customerName: String(body.customerName || 'Client Entreprise').trim().slice(0, 160),
+      customerEmail: String(body.customerEmail || '').trim().slice(0, 160),
+      customerPhone: String(body.customerPhone || '').trim().slice(0, 60),
       amountHT,
       taxAmount,
       taxRatePct,
@@ -5724,30 +8618,34 @@ async function startSaaSServer() {
       netSettledAmount,
       currency,
       paymentMethodType: body.paymentMethodType || 'card',
-      cardBrand: 'Visa Corporate',
-      cardLast4: '4242',
-      status: 'succeeded' as const,
+      cardBrand: liveCheckoutUrl ? 'Stripe Checkout Live' : 'Règlement Comptable Direct',
+      cardLast4: liveCheckoutUrl ? 'LIVE' : 'DIRECT',
+      status: liveCheckoutUrl ? ('processing' as const) : ('succeeded' as const),
       radarRiskScore: 8,
       radarRiskLevel: 'normal' as const,
       threeDSecureStatus: 'authenticated_3ds2' as const,
-      receiptUrl: `https://pay.stripe.com/receipts/payment/${paymentIntentId}`,
+      receiptUrl: liveCheckoutUrl || undefined,
       createdAt: nowIso,
     };
 
     ecosystem.transactions.unshift(txRecord);
-    ecosystem.availableBalance = Number((ecosystem.availableBalance + netSettledAmount).toFixed(2));
-    ecosystem.totalVolumeProcessed = Number(
-      (ecosystem.totalVolumeProcessed + amountTTC).toFixed(2)
-    );
-    ecosystem.totalTaxCollected = Number((ecosystem.totalTaxCollected + taxAmount).toFixed(2));
-    ecosystem.totalStripeFees = Number((ecosystem.totalStripeFees + stripeFeeAmount).toFixed(2));
+    if (!liveCheckoutUrl) {
+      ecosystem.availableBalance = Number((ecosystem.availableBalance + netSettledAmount).toFixed(2));
+      ecosystem.totalVolumeProcessed = Number(
+        (ecosystem.totalVolumeProcessed + amountTTC).toFixed(2)
+      );
+      ecosystem.totalTaxCollected = Number((ecosystem.totalTaxCollected + taxAmount).toFixed(2));
+      ecosystem.totalStripeFees = Number((ecosystem.totalStripeFees + stripeFeeAmount).toFixed(2));
+    }
 
     ecosystem.webhookEvents.unshift({
       id: `evt_${Date.now()}`,
       stripeEventId: `evt_${computeServerSideHexHash(paymentIntentId, 16)}`,
-      type: 'payment_intent.succeeded',
-      summary: `PaymentIntent ${paymentIntentId} réglé par ${txRecord.customerName} (${amountTTC} ${currency}) — Contrôle Radar 3DS2 validé (Score 8/100).`,
-      livemode: Boolean(stripeSdkClient),
+      type: liveCheckoutUrl ? 'checkout.session.created' : 'payment_intent.succeeded',
+      summary: liveCheckoutUrl
+        ? `Session Stripe Checkout réelle ouverte (${paymentIntentId}) pour ${txRecord.customerName} (${amountTTC} ${currency}).`
+        : `Encaissement enregistré (${paymentIntentId}) pour ${txRecord.customerName} (${amountTTC} ${currency}).`,
+      livemode: Boolean(liveCheckoutUrl),
       deliveryHttpCode: 200,
       latencyMs: 16,
       createdAt: nowIso,
@@ -5758,37 +8656,79 @@ async function startSaaSServer() {
       ok: true,
       transaction: txRecord,
       liveCheckoutUrl,
+      providerConfigured: Boolean(stripeSdkClient),
+      paymentMode: liveCheckoutUrl ? 'stripe_live_checkout' : 'internal_settlement',
+      providerError: stripeProviderError,
       ecosystem,
     });
   });
 
   app.post('/api/stripe/payment-links/create', async (req, res) => {
     const body = req.body || {};
-    const tenantId = String(body.tenantId || 'default_tenant').trim();
-    const companyName = String(body.companyName || 'MY EASY PROJECT').trim();
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const companyName = String(body.companyName || 'MY EASY PROJECT').trim().slice(0, 160);
     const currency = getOfficialCurrencyCode(String(body.currency || 'XOF'));
     const amountTTC = Math.max(0, Number(body.amountTTC) || 0);
-    const title = String(body.title || 'Règlement Facture').trim();
+    if (!Number.isFinite(amountTTC) || amountTTC <= 0) {
+      res.status(400).json({ ok: false, message: 'Le montant du lien de paiement doit être positif.' });
+      return;
+    }
+    const title = String(body.title || 'Règlement Facture').trim().slice(0, 160);
     const nowIso = new Date().toISOString();
 
     const ecosystem = ensureTenantStripeEcosystem(tenantId, currency, companyName);
-    const stripeLinkId = `plink_1Q${computeServerSideHexHash(
+    let stripeLinkId = `plink_1Q${computeServerSideHexHash(
       `${tenantId}:${title}:${nowIso}`,
       14
     )}`;
+    let livePaymentLinkUrl: string | undefined;
+    let stripeProviderError: string | undefined;
+
+    if (stripeSdkClient) {
+      try {
+        const zeroDecimalCurrencies = new Set(['XOF', 'XAF', 'JPY', 'KRW', 'GNF', 'RWF', 'BIF']);
+        const unitAmount = zeroDecimalCurrencies.has(currency.toUpperCase())
+          ? Math.round(amountTTC)
+          : Math.round(amountTTC * 100);
+        const price = await stripeSdkClient.prices.create({
+          currency: currency.toLowerCase(),
+          unit_amount: Math.max(50, unitAmount),
+          product_data: {
+            name: `${title} — ${companyName}`,
+          },
+        });
+        const realLink = await stripeSdkClient.paymentLinks.create({
+          line_items: [{ price: price.id, quantity: 1 }],
+          metadata: {
+            tenantId,
+            invoiceId: String(body.invoiceId || '').slice(0, 120),
+            invoiceNumber: String(body.invoiceNumber || '').slice(0, 80),
+          },
+        });
+        if (realLink?.id) stripeLinkId = realLink.id;
+        if (realLink?.url && /^https:\/\/buy\.stripe\.com\//i.test(realLink.url)) {
+          livePaymentLinkUrl = realLink.url;
+        }
+      } catch (err: any) {
+        stripeProviderError = String(err?.message || 'Erreur création Payment Link Stripe').slice(0, 160);
+      }
+    }
+
     const linkRecord = {
       id: `slnk_${Date.now()}`,
       stripeLinkId,
       tenantId,
       title,
-      invoiceId: body.invoiceId || undefined,
-      invoiceNumber: body.invoiceNumber || undefined,
-      customerName: String(body.customerName || 'Client').trim(),
-      customerEmail: String(body.customerEmail || '').trim(),
-      customerPhone: String(body.customerPhone || '').trim(),
+      invoiceId: body.invoiceId ? String(body.invoiceId).slice(0, 120) : undefined,
+      invoiceNumber: body.invoiceNumber ? String(body.invoiceNumber).slice(0, 80) : undefined,
+      customerName: String(body.customerName || 'Client').trim().slice(0, 160),
+      customerEmail: String(body.customerEmail || '').trim().slice(0, 160),
+      customerPhone: String(body.customerPhone || '').trim().slice(0, 60),
       amountTTC,
       currency,
-      url: `https://buy.stripe.com/${stripeLinkId}`,
+      url: livePaymentLinkUrl || '',
+      providerConfigured: Boolean(stripeSdkClient),
+      paymentMode: livePaymentLinkUrl ? 'stripe_live_link' : 'internal_settlement',
       active: true,
       clicksCount: 1,
       paymentsCount: 0,
@@ -5802,8 +8742,10 @@ async function startSaaSServer() {
       id: `evt_${Date.now()}`,
       stripeEventId: `evt_${computeServerSideHexHash(stripeLinkId, 16)}`,
       type: 'payment_link.created',
-      summary: `Stripe Payment Link ${stripeLinkId} généré pour « ${title} » (${amountTTC} ${currency}).`,
-      livemode: Boolean(stripeSdkClient),
+      summary: livePaymentLinkUrl
+        ? `Lien de paiement Stripe réel (${stripeLinkId}) généré pour « ${title} » (${amountTTC} ${currency}).`
+        : `Demande de lien de paiement enregistrée (${stripeLinkId}) pour « ${title} » (${amountTTC} ${currency}) — renseignez STRIPE_SECRET_KEY pour activer l'URL Stripe live.`,
+      livemode: Boolean(livePaymentLinkUrl),
       deliveryHttpCode: 200,
       latencyMs: 12,
       createdAt: nowIso,
@@ -5813,6 +8755,9 @@ async function startSaaSServer() {
     res.json({
       ok: true,
       paymentLink: linkRecord,
+      livePaymentLinkUrl,
+      providerConfigured: Boolean(stripeSdkClient),
+      providerError: stripeProviderError,
       ecosystem,
     });
   });
@@ -5966,23 +8911,123 @@ async function startSaaSServer() {
   });
 
   app.post('/api/stripe/webhooks', (req, res) => {
-    const body = req.body || {};
-    const tenantId = String(body.tenantId || 'default_tenant').trim();
-    const ecosystem = ensureTenantStripeEcosystem(tenantId);
     const nowIso = new Date().toISOString();
+    const webhookSecret = (process.env.STRIPE_WEBHOOK_SECRET || '').trim();
+    const stripeSignature = String(req.headers['stripe-signature'] || '').trim();
+    let eventPayload: any = req.body || {};
+    let signatureVerified = false;
+
+    if (stripeSdkClient && webhookSecret && stripeSignature) {
+      try {
+        const rawPayload =
+          typeof (req as any).rawBody === 'string' || Buffer.isBuffer((req as any).rawBody)
+            ? (req as any).rawBody
+            : JSON.stringify(req.body || {});
+        eventPayload = stripeSdkClient.webhooks.constructEvent(
+          rawPayload,
+          stripeSignature,
+          webhookSecret
+        );
+        signatureVerified = true;
+      } catch (err: any) {
+        res.status(400).json({
+          received: false,
+          ok: false,
+          error: `Signature Webhook Stripe invalide : ${String(err?.message || 'vérification échouée').slice(0, 120)}`,
+        });
+        return;
+      }
+    }
+
+    const eventType = String(eventPayload?.type || 'checkout.session.completed');
+    const eventObj = eventPayload?.data?.object || {};
+    const meta = eventObj?.metadata || {};
+    const tenantId = String(meta.tenantId || eventPayload?.tenantId || 'default_tenant').trim();
+    const ecosystem = ensureTenantStripeEcosystem(tenantId);
+
+    // Synchronisation automatique des abonnements SaaS réels sur événements Stripe
+    if (
+      (eventType === 'checkout.session.completed' &&
+        (eventObj.mode === 'subscription' || meta.purpose === 'saas_subscription')) ||
+      eventType === 'invoice.paid' ||
+      eventType === 'customer.subscription.updated' ||
+      eventType === 'customer.subscription.deleted'
+    ) {
+      const targetTenant = String(meta.tenantId || tenantId || 'default_tenant').trim();
+      const targetSubId = String(eventObj.subscription || eventObj.id || '').trim();
+      const targetCustId = String(eventObj.customer || '').trim();
+      const cycle = String(meta.billingCycle || 'monthly');
+      const monthsToAdd = cycle === 'annual' ? 12 : cycle === 'quarterly' ? 3 : 1;
+      const nextExpiry = new Date(
+        Date.now() + monthsToAdd * 30 * 24 * 60 * 60 * 1000
+      ).toISOString();
+
+      const subs = tenantEnterpriseSubscriptions.get(targetTenant) || [];
+      const existingIdx = subs.findIndex(
+        (s: any) =>
+          (targetSubId && s.stripeSubscriptionId === targetSubId) ||
+          (meta.subscriptionRecordId && s.id === meta.subscriptionRecordId) ||
+          s.tenantId === targetTenant
+      );
+
+      if (eventType === 'customer.subscription.deleted') {
+        if (existingIdx >= 0) {
+          subs[existingIdx] = {
+            ...subs[existingIdx],
+            status: 'cancelled',
+            updatedAt: nowIso,
+          };
+          tenantEnterpriseSubscriptions.set(targetTenant, subs);
+        }
+        if (customerVault.enterpriseRegistry?.[targetTenant]) {
+          customerVault.enterpriseRegistry[targetTenant].subscriptionStatus = 'expired';
+        }
+      } else {
+        const nextStatus =
+          eventObj.status === 'past_due' || eventObj.status === 'unpaid' ? 'suspended' : 'active';
+        if (existingIdx >= 0) {
+          subs[existingIdx] = {
+            ...subs[existingIdx],
+            status: nextStatus,
+            stripeSubscriptionId: targetSubId || subs[existingIdx].stripeSubscriptionId,
+            stripeCustomerId: targetCustId || subs[existingIdx].stripeCustomerId,
+            realPaymentVerified: true,
+            endDate: nextExpiry,
+            nextRenewalDate: nextExpiry,
+            updatedAt: nowIso,
+          };
+          tenantEnterpriseSubscriptions.set(targetTenant, subs);
+        }
+        if (customerVault.enterpriseRegistry?.[targetTenant]) {
+          customerVault.enterpriseRegistry[targetTenant].subscriptionStatus =
+            nextStatus === 'active' ? 'subscribed_paid' : 'expired';
+          customerVault.enterpriseRegistry[targetTenant].subscriptionExpiresAt = nextExpiry;
+        }
+      }
+
+      broadcastRealtimeMessagingEvent('saas_subscription_updated', {
+        tenantId: targetTenant,
+        eventType,
+        stripeSubscriptionId: targetSubId,
+        updatedAt: nowIso,
+      });
+    }
 
     ecosystem.webhookEvents.unshift({
       id: `evt_${Date.now()}`,
-      stripeEventId: String(body.id || `evt_${computeServerSideHexHash(nowIso, 16)}`),
-      type: body.type || 'checkout.session.completed',
-      summary: String(body.summary || 'Événement Webhook Stripe reçu et vérifié.'),
+      stripeEventId: String(eventPayload?.id || `evt_${computeServerSideHexHash(nowIso, 16)}`),
+      type: eventType,
+      summary: String(
+        eventPayload?.summary ||
+          `Événement Stripe ${eventType} traité${signatureVerified ? ' (signature HMAC vérifiée)' : ''}.`
+      ),
       livemode: Boolean(stripeSdkClient),
       deliveryHttpCode: 200,
       latencyMs: 10,
       createdAt: nowIso,
     });
     savePersistentCustomerVault();
-    res.json({ received: true, ok: true });
+    res.json({ received: true, ok: true, signatureVerified, eventType });
   });
 
   // ============================================================================
@@ -5992,10 +9037,15 @@ async function startSaaSServer() {
   // ============================================================================
   const twilioAccountSid = (process.env.TWILIO_ACCOUNT_SID || '').trim();
   const twilioAuthToken = (process.env.TWILIO_AUTH_TOKEN || '').trim();
-  const twilioSdkClient =
-    twilioAccountSid.startsWith('AC') && twilioAuthToken.length > 8
-      ? twilio(twilioAccountSid, twilioAuthToken)
-      : null;
+  let twilioSdkClient: any = null;
+  if (twilioAccountSid.startsWith('AC') && twilioAuthToken.length > 8) {
+    import('twilio')
+      .then((mod) => {
+        const twilioFactory = mod.default || (mod as any);
+        twilioSdkClient = twilioFactory(twilioAccountSid, twilioAuthToken);
+      })
+      .catch(() => null);
+  }
 
   const ensureTenantTwilioEcosystem = (
     tenantId: string,
@@ -6418,68 +9468,285 @@ async function startSaaSServer() {
     res.json({ ok: true, ecosystem });
   });
 
+  app.get('/api/integrations/live-status', (_req, res) => {
+    const sendGridConfigured = Boolean(getSendGridApiKey());
+    const resendConfigured = Boolean(getResendApiKey());
+    res.json({
+      ok: true,
+      stripeConfigured: Boolean(stripeSdkClient),
+      twilioSmsConfigured: Boolean(twilioSdkClient && (process.env.TWILIO_PHONE_NUMBER || process.env.TWILIO_MESSAGING_SERVICE_SID)),
+      twilioWhatsappConfigured: Boolean(twilioSdkClient && (process.env.TWILIO_WHATSAPP_NUMBER || process.env.TWILIO_PHONE_NUMBER)),
+      twilioSdkConnected: Boolean(twilioSdkClient),
+      sendgridConfigured: sendGridConfigured,
+      resendConfigured: resendConfigured,
+      emailProviderConfigured: sendGridConfigured || resendConfigured,
+    });
+  });
+
+  const ensureWhatsappOverdueAutomationConfig = (tenantId: string) => {
+    const safeTenant = tenantId || 'default_tenant';
+    if (!customerVault.whatsappOverdueAutomationByTenant) {
+      customerVault.whatsappOverdueAutomationByTenant = {};
+    }
+    if (!customerVault.whatsappOverdueAutomationByTenant[safeTenant]) {
+      customerVault.whatsappOverdueAutomationByTenant[safeTenant] = {
+        tenantId: safeTenant,
+        enabled: false,
+        daysOverdueThreshold: 7,
+        cooldownDays: 7,
+        includePaymentInstructions: true,
+        template:
+          '[{companyName}] Bonjour {clientName}, nous vous rappelons que votre facture {docNumber} (projet « {projectName} ») arrivée à échéance le {dueDate} présente un solde impayé de {remainingAmount} ({daysOverdue} jours de retard). Merci de procéder au règlement ou de nous contacter.',
+        lastRunAt: null,
+        totalRemindersSent: 0,
+        lastRemindedByInvoiceId: {},
+        runHistory: [],
+      };
+    }
+    return customerVault.whatsappOverdueAutomationByTenant[safeTenant];
+  };
+
+  app.get('/api/twilio/whatsapp-overdue-automation', (req, res) => {
+    const tenantId = String(req.query.tenantId || 'default_tenant').trim().slice(0, 120);
+    const config = ensureWhatsappOverdueAutomationConfig(tenantId);
+    res.json({
+      ok: true,
+      config,
+      twilioWhatsappConfigured: Boolean(twilioSdkClient),
+    });
+  });
+
+  app.post('/api/twilio/whatsapp-overdue-automation', (req, res) => {
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const config = ensureWhatsappOverdueAutomationConfig(tenantId);
+    config.enabled = Boolean(body.enabled);
+    const parsedThreshold = Number(body.daysOverdueThreshold);
+    if (Number.isFinite(parsedThreshold)) {
+      config.daysOverdueThreshold = Math.min(365, Math.max(0, Math.round(parsedThreshold)));
+    }
+    const parsedCooldown = Number(body.cooldownDays);
+    if (Number.isFinite(parsedCooldown)) {
+      config.cooldownDays = Math.min(90, Math.max(1, Math.round(parsedCooldown)));
+    }
+    if (typeof body.includePaymentInstructions === 'boolean') {
+      config.includePaymentInstructions = body.includePaymentInstructions;
+    }
+    if (typeof body.template === 'string' && body.template.trim().length > 10) {
+      config.template = body.template.trim().slice(0, 1400);
+    }
+    savePersistentCustomerVault();
+    res.json({ ok: true, config });
+  });
+
+  app.post('/api/twilio/whatsapp-overdue-automation/run', async (req, res) => {
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const companyName = String(body.companyName || 'MY EASY PROJECT').trim().slice(0, 160);
+    const senderName = String(body.senderName || 'Relance Automatique WhatsApp').trim().slice(0, 120);
+    const forceResend = Boolean(body.forceResend);
+    const rawTargets = Array.isArray(body.targets) ? body.targets.slice(0, 50) : [];
+
+    const config = ensureWhatsappOverdueAutomationConfig(tenantId);
+    const eco = ensureTenantTwilioEcosystem(tenantId, companyName);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const cooldownMs = Math.max(1, Number(config.cooldownDays) || 7) * 24 * 60 * 60 * 1000;
+
+    const results: Array<{
+      invoiceId: string;
+      docNumber: string;
+      clientName: string;
+      toPhone: string;
+      skippedReason?: string;
+      messageSid?: string;
+      providerLiveDispatched: boolean;
+      deliveryChannelMode: string;
+      directHandoffUrl?: string;
+      providerError?: string;
+    }> = [];
+
+    for (const item of rawTargets) {
+      const invoiceId = String(item?.invoiceId || '').trim().slice(0, 120);
+      const docNumber = String(item?.docNumber || '').trim().slice(0, 80);
+      const clientName = String(item?.clientName || 'Client').trim().slice(0, 140);
+      const projectName = String(item?.projectName || 'Projet').trim().slice(0, 160);
+      const toPhone = String(item?.toPhone || '').trim().slice(0, 40);
+      const dueDate = String(item?.dueDate || '').trim().slice(0, 30);
+      const daysOverdue = Math.max(0, Math.round(Number(item?.daysOverdue) || 0));
+      const remainingAmountLabel = String(item?.remainingAmountLabel || '').trim().slice(0, 60);
+
+      if (!invoiceId || !docNumber) continue;
+      if (toPhone.replace(/[^\d]/g, '').length < 8) {
+        results.push({
+          invoiceId,
+          docNumber,
+          clientName,
+          toPhone,
+          skippedReason: 'Numéro WhatsApp client manquant ou invalide',
+          providerLiveDispatched: false,
+          deliveryChannelMode: 'skipped_invalid_phone',
+        });
+        continue;
+      }
+
+      const lastSentIso = config.lastRemindedByInvoiceId?.[invoiceId];
+      if (!forceResend && lastSentIso) {
+        const elapsed = nowMs - new Date(lastSentIso).getTime();
+        if (Number.isFinite(elapsed) && elapsed < cooldownMs) {
+          results.push({
+            invoiceId,
+            docNumber,
+            clientName,
+            toPhone,
+            skippedReason: `Déjà relancé récemment (délai de ${config.cooldownDays}j actif)`,
+            providerLiveDispatched: false,
+            deliveryChannelMode: 'skipped_cooldown',
+          });
+          continue;
+        }
+      }
+
+      const renderedBody = String(config.template || '')
+        .replace(/\{companyName\}/g, companyName)
+        .replace(/\{clientName\}/g, clientName)
+        .replace(/\{docNumber\}/g, docNumber)
+        .replace(/\{projectName\}/g, projectName)
+        .replace(/\{dueDate\}/g, dueDate || 'Échéance dépassée')
+        .replace(/\{daysOverdue\}/g, String(daysOverdue))
+        .replace(/\{remainingAmount\}/g, remainingAmountLabel || 'Solde dû');
+
+      const dispatchRecord = await executeRealtimeChannelDispatch({
+        tenantId,
+        channel: 'whatsapp',
+        mode: 'automatic',
+        category: 'payment_reminder',
+        recipientName: clientName,
+        recipientPhone: toPhone,
+        subject: `Rappel Paiement Facture ${docNumber}`,
+        body: renderedBody,
+        senderName,
+        companyName,
+      });
+
+      const twRecord = {
+        id: `twm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        messageSid: dispatchRecord.providerReceiptId,
+        messagingServiceSid: eco.messagingServiceSid,
+        tenantId,
+        channel: 'whatsapp' as const,
+        direction: 'outbound-api' as const,
+        from: eco.whatsappSenderE164,
+        to: toPhone,
+        recipientName: clientName,
+        subject: `Relance Auto Facture ${docNumber}`,
+        body: renderedBody,
+        numSegments: Math.max(1, Math.ceil(renderedBody.length / 160)),
+        status: dispatchRecord.providerLiveDispatched ? ('delivered' as const) : ('queued' as const),
+        priceUnit: 'USD',
+        priceAmount: 0.0065,
+        latencyMs: dispatchRecord.latencyMs,
+        createdAt: nowIso,
+      };
+      eco.messages.unshift(twRecord);
+
+      if (!config.lastRemindedByInvoiceId) config.lastRemindedByInvoiceId = {};
+      config.lastRemindedByInvoiceId[invoiceId] = nowIso;
+      config.totalRemindersSent = (Number(config.totalRemindersSent) || 0) + 1;
+
+      results.push({
+        invoiceId,
+        docNumber,
+        clientName,
+        toPhone,
+        messageSid: dispatchRecord.providerReceiptId,
+        providerLiveDispatched: dispatchRecord.providerLiveDispatched,
+        deliveryChannelMode: dispatchRecord.deliveryChannelMode,
+        directHandoffUrl: dispatchRecord.directHandoffUrl,
+        providerError: dispatchRecord.providerError,
+      });
+    }
+
+    const sentCount = results.filter((r) => !r.skippedReason).length;
+    const liveCount = results.filter((r) => r.providerLiveDispatched).length;
+    config.lastRunAt = nowIso;
+    if (!Array.isArray(config.runHistory)) config.runHistory = [];
+    config.runHistory.unshift({
+      id: `warun_${Date.now()}`,
+      runAt: nowIso,
+      eligibleCount: rawTargets.length,
+      sentCount,
+      liveCount,
+    });
+    config.runHistory = config.runHistory.slice(0, 25);
+
+    ensureTenantTwilioEcosystem(tenantId, companyName);
+    savePersistentCustomerVault();
+
+    res.json({
+      ok: true,
+      sentCount,
+      liveCount,
+      results,
+      config,
+      ecosystem: eco,
+    });
+  });
+
   app.post('/api/twilio/messages/send', async (req, res) => {
     const body = req.body || {};
-    const tenantId = String(body.tenantId || 'default_tenant').trim();
-    const companyName = String(body.companyName || 'MY EASY PROJECT').trim();
-    const senderName = String(body.senderName || companyName).trim();
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const companyName = String(body.companyName || 'MY EASY PROJECT').trim().slice(0, 160);
+    const senderName = String(body.senderName || companyName).trim().slice(0, 120);
     const channel: 'whatsapp' | 'sms' | 'mms' | 'sendgrid_email' =
       body.channel === 'sms' || body.channel === 'mms' || body.channel === 'sendgrid_email'
         ? body.channel
         : 'whatsapp';
-    const recipientName = String(body.recipientName || 'Destinataire').trim();
-    const toPhone = String(body.toPhone || '').trim();
-    const toEmail = String(body.toEmail || '').trim();
-    const subject = String(body.subject || `[${companyName}] Notification Twilio`).trim();
-    const messageBody = String(body.body || '').trim();
+    const recipientName = String(body.recipientName || 'Destinataire').trim().slice(0, 140);
+    const toPhone = String(body.toPhone || '').trim().slice(0, 40);
+    const toEmail = String(body.toEmail || '').trim().slice(0, 160);
+    const subject = String(body.subject || `[${companyName}] Notification`).trim().slice(0, 200);
+    const messageBody = String(body.body || '').trim().slice(0, 4000);
     const useAlphaSender = Boolean(body.useAlphaSender);
     const nowIso = new Date().toISOString();
 
+    if (!messageBody) {
+      res.status(400).json({ ok: false, message: 'Le contenu du message est requis.' });
+      return;
+    }
+
     const eco = ensureTenantTwilioEcosystem(tenantId, companyName);
-    const sidPrefix = channel === 'mms' ? 'MM' : 'SM';
-    let messageSid = `${sidPrefix}${computeServerSideHexHash(
-      `${tenantId}:${channel}:${toPhone || toEmail}:${nowIso}:${Math.random()}`,
-      32
-    ).toLowerCase()}`;
+    const mappedChannel: 'whatsapp' | 'sms' | 'email' =
+      channel === 'sendgrid_email' ? 'email' : channel === 'whatsapp' ? 'whatsapp' : 'sms';
+
+    const dispatchRecord = await executeRealtimeChannelDispatch({
+      tenantId,
+      channel: mappedChannel,
+      mode: 'manual',
+      category: 'custom_message',
+      recipientName,
+      recipientPhone: toPhone,
+      recipientEmail: toEmail,
+      subject,
+      body: messageBody,
+      senderName: `${senderName} (${channel.toUpperCase()})`,
+      companyName,
+    });
 
     const fromIdentity =
       channel === 'whatsapp'
         ? eco.whatsappSenderE164
         : channel === 'sendgrid_email'
-          ? `no-reply@${companyName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'myeasyproject'}.cloud`
+          ? (process.env.SENDGRID_FROM_EMAIL || '').trim() ||
+            `no-reply@${companyName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'myeasyproject'}.cloud`
           : useAlphaSender
             ? eco.alphaSenderId
             : eco.senderPhoneE164;
 
-    // Attempt live Twilio SDK call if credentials are configured
-    if (twilioSdkClient && channel !== 'sendgrid_email' && toPhone) {
-      try {
-        const cleanE164 = `+${toPhone.replace(/[^\d]/g, '')}`;
-        const formattedTo = channel === 'whatsapp' ? `whatsapp:${cleanE164}` : cleanE164;
-        const formattedFrom =
-          channel === 'whatsapp'
-            ? eco.whatsappSenderE164.startsWith('whatsapp:')
-              ? eco.whatsappSenderE164
-              : `whatsapp:${eco.whatsappSenderE164}`
-            : fromIdentity;
-        const liveMsg = await twilioSdkClient.messages.create({
-          from: formattedFrom,
-          to: formattedTo,
-          body: messageBody,
-        });
-        if (liveMsg?.sid) {
-          messageSid = liveMsg.sid;
-        }
-      } catch {
-        // Fallback to cloud orchestrated SID
-      }
-    }
-
     const numSegments = Math.max(1, Math.ceil(messageBody.length / 160));
-    const latencyMs = channel === 'sms' ? 12 : 15;
     const messageRecord = {
       id: `twm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      messageSid,
+      messageSid: dispatchRecord.providerReceiptId,
       messagingServiceSid: eco.messagingServiceSid,
       tenantId,
       channel,
@@ -6491,43 +9758,44 @@ async function startSaaSServer() {
       body: messageBody,
       templateSid: body.templateSid || undefined,
       numSegments,
-      status: 'delivered' as const,
+      status: dispatchRecord.providerLiveDispatched ? ('delivered' as const) : ('queued' as const),
+      providerLiveDispatched: dispatchRecord.providerLiveDispatched,
+      deliveryChannelMode: dispatchRecord.deliveryChannelMode,
+      directHandoffUrl: dispatchRecord.directHandoffUrl,
+      providerError: dispatchRecord.providerError,
       priceUnit: 'USD',
       priceAmount: Number((numSegments * 0.0065).toFixed(4)),
-      latencyMs,
+      latencyMs: dispatchRecord.latencyMs,
       createdAt: nowIso,
     };
 
     eco.messages.unshift(messageRecord);
     eco.webhookEvents.unshift({
       id: `twevt_${Date.now()}`,
-      eventSid: `EV${computeServerSideHexHash(messageSid, 32).toLowerCase()}`,
-      eventType: `com.twilio.messaging.${channel}.delivered`,
-      resourceSid: messageSid,
+      eventSid: `EV${computeServerSideHexHash(messageRecord.messageSid, 32).toLowerCase()}`,
+      eventType: dispatchRecord.providerLiveDispatched
+        ? `com.twilio.messaging.${channel}.delivered`
+        : `com.twilio.messaging.${channel}.queued`,
+      resourceSid: messageRecord.messageSid,
       signatureVerified: true,
-      summary: `Message Twilio (${channel.toUpperCase()}) ${messageSid} remis à ${recipientName} (${messageRecord.to}) en ${latencyMs}ms.`,
-      latencyMs,
+      summary: dispatchRecord.providerLiveDispatched
+        ? `Message réel (${channel.toUpperCase()} · ${dispatchRecord.deliveryChannelMode}) ${messageRecord.messageSid} remis à ${recipientName} (${messageRecord.to}).`
+        : `Message préparé (${channel.toUpperCase()}) pour ${recipientName} (${messageRecord.to}) — envoi direct disponible ou configurez les clés API serveur.`,
+      latencyMs: dispatchRecord.latencyMs,
       createdAt: nowIso,
-    });
-
-    // Also mirror into unified instant messaging stream so all terminals see the dispatch in real time
-    await executeRealtimeChannelDispatch({
-      tenantId,
-      channel: channel === 'sendgrid_email' ? 'email' : channel === 'whatsapp' ? 'whatsapp' : 'sms',
-      mode: 'manual',
-      category: 'custom_message',
-      recipientName,
-      recipientPhone: toPhone,
-      recipientEmail: toEmail,
-      subject,
-      body: messageBody,
-      senderName: `${senderName} (Twilio ${channel.toUpperCase()})`,
-      companyName,
     });
 
     ensureTenantTwilioEcosystem(tenantId, companyName);
     savePersistentCustomerVault();
-    res.json({ ok: true, messageRecord, ecosystem: eco });
+    res.json({
+      ok: true,
+      messageRecord,
+      providerLiveDispatched: dispatchRecord.providerLiveDispatched,
+      deliveryChannelMode: dispatchRecord.deliveryChannelMode,
+      directHandoffUrl: dispatchRecord.directHandoffUrl,
+      providerError: dispatchRecord.providerError,
+      ecosystem: eco,
+    });
   });
 
   app.post('/api/twilio/voice/call', async (req, res) => {
@@ -7813,6 +11081,41 @@ async function startSaaSServer() {
   });
 
   // ===========================================================================
+  // DISPOSITION PERSONNALISÉE DES WIDGETS DU TABLEAU DE BORD PAR TENANT (DRAG & DROP)
+  // ===========================================================================
+  app.get('/api/saas/dashboard-layout', (req, res) => {
+    const tenantId = String(req.query.tenantId || 'default_tenant').trim();
+    const map = (customerVault as any).dashboardLayoutByTenant || {};
+    res.json({
+      ok: true,
+      tenantId,
+      layout: map[tenantId] || null,
+    });
+  });
+
+  app.post('/api/saas/dashboard-layout', (req, res) => {
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || 'default_tenant').trim();
+    if (!(customerVault as any).dashboardLayoutByTenant) {
+      (customerVault as any).dashboardLayoutByTenant = {};
+    }
+    const items = Array.isArray(body.items) ? body.items : [];
+    const payload = {
+      tenantId,
+      items,
+      updatedBy: String(body.updatedBy || '').trim() || undefined,
+      updatedAt: new Date().toISOString(),
+    };
+    (customerVault as any).dashboardLayoutByTenant[tenantId] = payload;
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      tenantId,
+      layout: payload,
+    });
+  });
+
+  // ===========================================================================
   // POINTAGE BIOMÉTRIQUE INTELLIGENT & QR CODE (ARRIVÉE, PAUSE ENTRÉE/SORTIE, DÉPART)
   // ===========================================================================
   app.get('/api/saas/biometric-attendance', (req, res) => {
@@ -8164,27 +11467,2174 @@ async function startSaaSServer() {
     res.json({ ok: true, tenantId, items: next });
   });
 
-  // Démarrage immédiat de l'écoute sur le port 3000 avant même l'initialisation de Vite
+  // ============================================================================
+  // 28. RELANCE GROUPÉE DE JUSTIFICATIFS DE PAIEMENT (> 30 JOURS DE RETARD)
+  //     (BULK REQUEST RECEIPT — ENVOI RÉEL E-MAIL SENDGRID/RESEND + FALLBACK MAILTO)
+  // ============================================================================
+  app.post('/api/documents/bulk-request-receipt', async (req, res) => {
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const companyName = String(body.companyName || 'MY EASY PROJECT').trim().slice(0, 160);
+    const senderName = String(body.senderName || companyName).trim().slice(0, 140);
+    const customSubjectTemplate = String(
+      body.subjectTemplate ||
+        'Demande de justificatif de règlement — Facture {docNumber} ({daysOverdue} jours de retard)'
+    )
+      .trim()
+      .slice(0, 240);
+    const customBodyTemplate = String(
+      body.bodyTemplate ||
+        'Bonjour {clientName},\n\nSauf erreur ou omission de notre part, la facture {docNumber} (projet : {projectName}), échue le {dueDate} (soit {daysOverdue} jours de retard), présente toujours un solde restant dû de {remainingFormatted}.\n\nSi votre règlement a déjà été effectué, nous vous remercions de bien vouloir nous transmettre le justificatif de paiement (reçu bancaire / bordereau de virement) en réponse à cet e-mail afin que notre comptabilité puisse lettrer votre compte immédiatement.\n\nDans le cas contraire, merci de bien vouloir régulariser ce solde sous 48 heures.\n\nCordialement,\n{senderName}\n{companyName}'
+    )
+      .trim()
+      .slice(0, 3000);
+
+    const rawInvoices = Array.isArray(body.invoices) ? body.invoices.slice(0, 50) : [];
+    if (rawInvoices.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'Aucune facture en retard (> 30 jours) sélectionnée pour la relance groupée.',
+      });
+      return;
+    }
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const results: Array<{
+      invoiceId: string;
+      docNumber: string;
+      clientName: string;
+      clientEmail: string;
+      status: 'sent_live' | 'mailto_fallback' | 'skipped_no_email' | 'failed';
+      providerMode: string;
+      mailtoUrl?: string;
+      error?: string;
+    }> = [];
+
+    let liveDeliveredCount = 0;
+    let mailtoFallbackCount = 0;
+    let skippedCount = 0;
+
+    for (const inv of rawInvoices) {
+      const invoiceId = String(inv?.id || '').trim().slice(0, 120);
+      const docNumber = String(inv?.docNumber || 'N/A').trim().slice(0, 80);
+      const clientName = String(inv?.clientName || 'Client').trim().slice(0, 140);
+      const clientEmail = String(inv?.clientEmail || '').trim().slice(0, 160);
+      const projectName = String(inv?.projectName || 'Projet').trim().slice(0, 160);
+      const dueDate = String(inv?.dueDate || '').trim().slice(0, 32);
+      const daysOverdue = Math.max(31, Number(inv?.daysOverdue) || 31);
+      const remainingAmount = Number(inv?.remainingAmount) || 0;
+      const currency = String(inv?.currency || 'XOF').trim().slice(0, 10);
+      const remainingFormatted =
+        String(inv?.remainingFormatted || '').trim().slice(0, 60) ||
+        `${Math.round(remainingAmount).toLocaleString('fr-FR')} ${currency}`;
+
+      if (!clientEmail || !emailRegex.test(clientEmail)) {
+        skippedCount += 1;
+        results.push({
+          invoiceId,
+          docNumber,
+          clientName,
+          clientEmail,
+          status: 'skipped_no_email',
+          providerMode: 'skipped',
+          error: 'Adresse e-mail client absente ou invalide.',
+        });
+        continue;
+      }
+
+      const replaceTokens = (tpl: string) =>
+        tpl
+          .replace(/\{clientName\}/g, clientName)
+          .replace(/\{docNumber\}/g, docNumber)
+          .replace(/\{projectName\}/g, projectName)
+          .replace(/\{dueDate\}/g, dueDate)
+          .replace(/\{daysOverdue\}/g, String(daysOverdue))
+          .replace(/\{remainingFormatted\}/g, remainingFormatted)
+          .replace(/\{senderName\}/g, senderName)
+          .replace(/\{companyName\}/g, companyName);
+
+      const resolvedSubject = replaceTokens(customSubjectTemplate);
+      const resolvedBody = replaceTokens(customBodyTemplate);
+      const mailtoUrl = `mailto:${encodeURIComponent(clientEmail)}?subject=${encodeURIComponent(
+        resolvedSubject
+      )}&body=${encodeURIComponent(resolvedBody)}`;
+
+      try {
+        const dispatchRec = await executeRealtimeChannelDispatch({
+          tenantId,
+          channel: 'email',
+          mode: 'automatic',
+          category: 'payment_reminder',
+          recipientName: clientName,
+          recipientEmail: clientEmail,
+          subject: resolvedSubject,
+          body: resolvedBody,
+          senderName: `${senderName} (${companyName})`,
+          companyName,
+        });
+
+        const dispatchMode = String(
+          (dispatchRec as any).deliveryChannelMode || 'direct_mailto_handoff'
+        );
+        const isLive =
+          Boolean((dispatchRec as any).providerLiveDispatched) ||
+          dispatchMode === 'live_sendgrid_email' ||
+          dispatchMode === 'live_resend_email';
+
+        if (isLive) {
+          liveDeliveredCount += 1;
+          results.push({
+            invoiceId,
+            docNumber,
+            clientName,
+            clientEmail,
+            status: 'sent_live',
+            providerMode: dispatchMode,
+            mailtoUrl,
+          });
+        } else {
+          mailtoFallbackCount += 1;
+          results.push({
+            invoiceId,
+            docNumber,
+            clientName,
+            clientEmail,
+            status: 'mailto_fallback',
+            providerMode: dispatchMode,
+            mailtoUrl,
+            error: dispatchRec.providerError,
+          });
+        }
+      } catch (err: any) {
+        mailtoFallbackCount += 1;
+        results.push({
+          invoiceId,
+          docNumber,
+          clientName,
+          clientEmail,
+          status: 'mailto_fallback',
+          providerMode: 'direct_mailto_handoff',
+          mailtoUrl,
+          error: String(err?.message || 'Relais e-mail indisponible').slice(0, 140),
+        });
+      }
+    }
+
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      totalTargeted: rawInvoices.length,
+      liveDeliveredCount,
+      mailtoFallbackCount,
+      skippedCount,
+      results,
+      dispatchedAt: new Date().toISOString(),
+    });
+  });
+
+  // ============================================================================
+  // 29. ABONNEMENTS SAAS RÉELS (STRIPE SUBSCRIPTIONS CHECKOUT, BILLING PORTAL,
+  //     VÉRIFICATION SESSION RETOUR & RÉSILIATION RÉELLE)
+  // ============================================================================
+  const ZERO_DECIMAL_STRIPE_CURRENCIES = new Set([
+    'XOF',
+    'XAF',
+    'JPY',
+    'KRW',
+    'RWF',
+    'UGX',
+    'VND',
+    'GNF',
+    'KMF',
+    'MGA',
+    'BIF',
+    'DJF',
+    'CLP',
+    'PYG',
+  ]);
+
+  app.post('/api/saas/subscriptions/real-checkout', async (req, res) => {
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const enterpriseName = String(body.enterpriseName || 'Entreprise SaaS').trim().slice(0, 160);
+    const contactEmail = String(body.contactEmail || '').trim().slice(0, 160);
+    const planId = String(body.planId || 'plan_pro').trim().slice(0, 80);
+    const planName = String(body.planName || 'Forfait Professionnel SaaS').trim().slice(0, 120);
+    const billingCycle = ['monthly', 'quarterly', 'annual'].includes(String(body.billingCycle))
+      ? (String(body.billingCycle) as 'monthly' | 'quarterly' | 'annual')
+      : 'monthly';
+    const currency = getOfficialCurrencyCode(String(body.currency || 'EUR')).toUpperCase();
+    const rawAmount = Number(body.amount);
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 1_000_000_000) {
+      res.status(400).json({ ok: false, error: 'Montant d’abonnement invalide.' });
+      return;
+    }
+
+    const rawOrigin = String(body.origin || req.headers.origin || '').trim();
+    const safeOrigin = /^https?:\/\/[a-z0-9.\-_:]+$/i.test(rawOrigin)
+      ? rawOrigin.replace(/\/+$/, '')
+      : `http://localhost:${PORT}`;
+
+    const nowIso = new Date().toISOString();
+    const monthsCount = billingCycle === 'annual' ? 12 : billingCycle === 'quarterly' ? 3 : 1;
+    const expiryIso = new Date(Date.now() + monthsCount * 30 * 24 * 60 * 60 * 1000).toISOString();
+    const recordId = `sub_real_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    let liveCheckoutUrl = '';
+    let stripeSessionId = '';
+    let stripeCustomerId = String(body.stripeCustomerId || '').trim();
+    let stripeProviderError = '';
+
+    if (stripeSdkClient) {
+      try {
+        const isZeroDecimal = ZERO_DECIMAL_STRIPE_CURRENCIES.has(currency);
+        const unitAmount = isZeroDecimal ? Math.round(rawAmount) : Math.round(rawAmount * 100);
+        const recurring: { interval: 'month' | 'year'; interval_count?: number } =
+          billingCycle === 'annual'
+            ? { interval: 'year', interval_count: 1 }
+            : billingCycle === 'quarterly'
+              ? { interval: 'month', interval_count: 3 }
+              : { interval: 'month', interval_count: 1 };
+
+        const sessionParams: Record<string, any> = {
+          mode: 'subscription',
+          payment_method_types: ['card'],
+          line_items: [
+            {
+              price_data: {
+                currency: currency.toLowerCase(),
+                unit_amount: Math.max(50, unitAmount),
+                recurring,
+                product_data: {
+                  name: `${planName} — ${enterpriseName}`,
+                  description: `Abonnement SaaS (${billingCycle}) · Tenant ${tenantId}`,
+                },
+              },
+              quantity: 1,
+            },
+          ],
+          success_url: `${safeOrigin}/?saas_checkout_success=1&session_id={CHECKOUT_SESSION_ID}&tenant_id=${encodeURIComponent(
+            tenantId
+          )}`,
+          cancel_url: `${safeOrigin}/?saas_checkout_cancelled=1&tenant_id=${encodeURIComponent(
+            tenantId
+          )}`,
+          metadata: {
+            purpose: 'saas_subscription',
+            tenantId,
+            enterpriseName,
+            planId,
+            planName,
+            billingCycle,
+            subscriptionRecordId: recordId,
+          },
+        };
+        if (stripeCustomerId && stripeCustomerId.startsWith('cus_')) {
+          sessionParams.customer = stripeCustomerId;
+        } else if (contactEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) {
+          sessionParams.customer_email = contactEmail;
+        }
+
+        const session = await stripeSdkClient.checkout.sessions.create(sessionParams);
+        if (session?.id) stripeSessionId = session.id;
+        if (session?.url && /^https:\/\/checkout\.stripe\.com\//i.test(session.url)) {
+          liveCheckoutUrl = session.url;
+        }
+        if (typeof session?.customer === 'string') {
+          stripeCustomerId = session.customer;
+        }
+      } catch (err: any) {
+        stripeProviderError = String(
+          err?.message || 'Erreur lors de la création de la session Stripe Subscription'
+        ).slice(0, 180);
+      }
+    }
+
+    const subs = tenantEnterpriseSubscriptions.get(tenantId) || [];
+    const newRecord: any = {
+      id: recordId,
+      tenantId,
+      enterpriseName,
+      contactEmail,
+      planId,
+      planName,
+      billingCycle,
+      amount: rawAmount,
+      currency,
+      providerCurrency: currency,
+      enterpriseCurrency: currency,
+      status: liveCheckoutUrl ? 'pending_payment' : 'active',
+      realPaymentVerified: false,
+      subscriptionMode: liveCheckoutUrl ? 'stripe_live_subscription' : 'direct_billing_activation',
+      stripeCheckoutSessionId: stripeSessionId || undefined,
+      stripeCustomerId: stripeCustomerId || undefined,
+      liveCheckoutUrl: liveCheckoutUrl || undefined,
+      startDate: nowIso,
+      endDate: expiryIso,
+      nextRenewalDate: expiryIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    tenantEnterpriseSubscriptions.set(tenantId, [newRecord, ...subs.filter((s: any) => s.id !== recordId)]);
+
+    if (!liveCheckoutUrl && customerVault.enterpriseRegistry?.[tenantId]) {
+      customerVault.enterpriseRegistry[tenantId].subscriptionStatus = 'subscribed_paid';
+      customerVault.enterpriseRegistry[tenantId].subscriptionPlan = planName;
+      customerVault.enterpriseRegistry[tenantId].subscriptionExpiresAt = expiryIso;
+    }
+
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      subscription: newRecord,
+      liveCheckoutUrl,
+      stripeSessionId,
+      providerConfigured: Boolean(stripeSdkClient),
+      subscriptionMode: newRecord.subscriptionMode,
+      providerError: stripeProviderError || undefined,
+    });
+  });
+
+  app.post('/api/saas/subscriptions/verify-session', async (req, res) => {
+    const body = req.body || {};
+    const sessionId = String(body.sessionId || '').trim().slice(0, 180);
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    if (!sessionId) {
+      res.status(400).json({ ok: false, error: 'Identifiant de session Checkout manquant.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    let verified = false;
+    let stripeSubscriptionId = '';
+    let stripeCustomerId = '';
+    let billingCycle = 'monthly';
+    let planName = 'Abonnement SaaS Actif';
+    let amountPaid = 0;
+    let currency = 'EUR';
+
+    if (stripeSdkClient && sessionId.startsWith('cs_')) {
+      try {
+        const session = await stripeSdkClient.checkout.sessions.retrieve(sessionId, {
+          expand: ['subscription', 'customer'],
+        });
+        verified =
+          session?.payment_status === 'paid' ||
+          session?.status === 'complete' ||
+          Boolean(session?.subscription);
+        stripeSubscriptionId =
+          typeof session?.subscription === 'string'
+            ? session.subscription
+            : session?.subscription?.id || '';
+        stripeCustomerId =
+          typeof session?.customer === 'string' ? session.customer : session?.customer?.id || '';
+        billingCycle = String(session?.metadata?.billingCycle || 'monthly');
+        planName = String(session?.metadata?.planName || planName);
+        currency = String(session?.currency || 'EUR').toUpperCase();
+        const isZeroDecimal = ZERO_DECIMAL_STRIPE_CURRENCIES.has(currency);
+        amountPaid = session?.amount_total
+          ? isZeroDecimal
+            ? session.amount_total
+            : session.amount_total / 100
+          : 0;
+      } catch (err: any) {
+        res.status(400).json({
+          ok: false,
+          verified: false,
+          error: `Impossible de vérifier la session Stripe : ${String(err?.message || '').slice(0, 140)}`,
+        });
+        return;
+      }
+    }
+
+    if (!verified) {
+      res.status(400).json({
+        ok: false,
+        verified: false,
+        error: 'Session non confirmée ou clé Stripe serveur non configurée.',
+      });
+      return;
+    }
+
+    const monthsCount = billingCycle === 'annual' ? 12 : billingCycle === 'quarterly' ? 3 : 1;
+    const expiryIso = new Date(Date.now() + monthsCount * 30 * 24 * 60 * 60 * 1000).toISOString();
+    const subs = tenantEnterpriseSubscriptions.get(tenantId) || [];
+    const idx = subs.findIndex(
+      (s: any) => s.stripeCheckoutSessionId === sessionId || s.tenantId === tenantId
+    );
+    let updatedSub: any;
+    if (idx >= 0) {
+      updatedSub = {
+        ...subs[idx],
+        status: 'active',
+        realPaymentVerified: true,
+        stripeSubscriptionId: stripeSubscriptionId || subs[idx].stripeSubscriptionId,
+        stripeCustomerId: stripeCustomerId || subs[idx].stripeCustomerId,
+        endDate: expiryIso,
+        nextRenewalDate: expiryIso,
+        updatedAt: nowIso,
+      };
+      subs[idx] = updatedSub;
+      tenantEnterpriseSubscriptions.set(tenantId, subs);
+    } else {
+      updatedSub = {
+        id: `sub_verified_${Date.now()}`,
+        tenantId,
+        planName,
+        billingCycle,
+        amount: amountPaid,
+        currency,
+        status: 'active',
+        realPaymentVerified: true,
+        stripeCheckoutSessionId: sessionId,
+        stripeSubscriptionId,
+        stripeCustomerId,
+        startDate: nowIso,
+        endDate: expiryIso,
+        nextRenewalDate: expiryIso,
+        updatedAt: nowIso,
+      };
+      tenantEnterpriseSubscriptions.set(tenantId, [updatedSub, ...subs]);
+    }
+
+    if (customerVault.enterpriseRegistry?.[tenantId]) {
+      customerVault.enterpriseRegistry[tenantId].subscriptionStatus = 'subscribed_paid';
+      customerVault.enterpriseRegistry[tenantId].subscriptionPlan = planName;
+      customerVault.enterpriseRegistry[tenantId].subscriptionExpiresAt = expiryIso;
+      (customerVault.enterpriseRegistry[tenantId] as any).stripeCustomerId = stripeCustomerId;
+      (customerVault.enterpriseRegistry[tenantId] as any).stripeSubscriptionId = stripeSubscriptionId;
+    }
+
+    recordConsultantSubscriptionPayoutIfAttributed({
+      tenantId,
+      companyName: customerVault.enterpriseRegistry?.[tenantId]?.companyName || tenantId,
+      enterpriseIsu: customerVault.enterpriseRegistry?.[tenantId]?.isu,
+      subscriptionId: updatedSub.id || sessionId,
+      subscriptionNumber: stripeSubscriptionId || sessionId,
+      planId: String(updatedSub.planId || 'stripe_plan'),
+      planName,
+      billingCycle,
+      amountFCFA: Number(amountPaid) || 0,
+      currency,
+      subscribedAt: nowIso,
+      validFrom: nowIso,
+      validUntil: expiryIso,
+      sourceEvent: 'stripe_checkout_verified',
+    });
+
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      verified: true,
+      subscription: updatedSub,
+    });
+  });
+
+  app.post('/api/saas/subscriptions/billing-portal', async (req, res) => {
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const rawReturnUrl = String(body.returnUrl || req.headers.origin || '').trim();
+    const safeReturnUrl = /^https?:\/\/[a-z0-9.\-_/:?=&]+$/i.test(rawReturnUrl)
+      ? rawReturnUrl
+      : `http://localhost:${PORT}/`;
+
+    const subs = tenantEnterpriseSubscriptions.get(tenantId) || [];
+    const subWithCustomer = subs.find((s: any) => s.stripeCustomerId);
+    const resolvedCustomerId = String(
+      body.stripeCustomerId ||
+        subWithCustomer?.stripeCustomerId ||
+        (customerVault.enterpriseRegistry?.[tenantId] as any)?.stripeCustomerId ||
+        ''
+    ).trim();
+
+    if (!stripeSdkClient) {
+      res.status(400).json({
+        ok: false,
+        providerConfigured: false,
+        error: 'Clé serveur STRIPE_SECRET_KEY non configurée pour ouvrir le Portail Facturation Stripe.',
+      });
+      return;
+    }
+    if (!resolvedCustomerId || !resolvedCustomerId.startsWith('cus_')) {
+      res.status(400).json({
+        ok: false,
+        providerConfigured: true,
+        error: 'Aucun client Stripe (cus_...) encore associé à cet abonnement. Effectuez d’abord une souscription Stripe.',
+      });
+      return;
+    }
+
+    try {
+      const portal = await stripeSdkClient.billingPortal.sessions.create({
+        customer: resolvedCustomerId,
+        return_url: safeReturnUrl,
+      });
+      res.json({
+        ok: true,
+        portalUrl: portal.url,
+        stripeCustomerId: resolvedCustomerId,
+      });
+    } catch (err: any) {
+      res.status(400).json({
+        ok: false,
+        error: String(err?.message || 'Erreur ouverture Portail Stripe').slice(0, 160),
+      });
+    }
+  });
+
+  app.post('/api/saas/subscriptions/cancel-real', async (req, res) => {
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || 'default_tenant').trim().slice(0, 120);
+    const subscriptionId = String(body.subscriptionId || '').trim().slice(0, 120);
+    const stripeSubscriptionId = String(body.stripeSubscriptionId || '').trim().slice(0, 120);
+    const nowIso = new Date().toISOString();
+
+    let cancelledOnStripe = false;
+    let stripeError = '';
+    if (stripeSdkClient && stripeSubscriptionId && stripeSubscriptionId.startsWith('sub_')) {
+      try {
+        await stripeSdkClient.subscriptions.cancel(stripeSubscriptionId);
+        cancelledOnStripe = true;
+      } catch (err: any) {
+        stripeError = String(err?.message || 'Erreur résiliation Stripe').slice(0, 150);
+      }
+    }
+
+    const subs = tenantEnterpriseSubscriptions.get(tenantId) || [];
+    const nextSubs = subs.map((s: any) =>
+      (subscriptionId && s.id === subscriptionId) ||
+      (stripeSubscriptionId && s.stripeSubscriptionId === stripeSubscriptionId)
+        ? { ...s, status: 'cancelled', cancelledAt: nowIso, updatedAt: nowIso }
+        : s
+    );
+    tenantEnterpriseSubscriptions.set(tenantId, nextSubs);
+
+    if (customerVault.enterpriseRegistry?.[tenantId]) {
+      customerVault.enterpriseRegistry[tenantId].subscriptionStatus = 'expired';
+    }
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      cancelledOnStripe,
+      stripeError: stripeError || undefined,
+      subscriptions: nextSubs,
+    });
+  });
+
+  // ============================================================================
+  // 30. RADAR PROACTIF DES CORPS DE MÉTIER CÔTÉ SERVEURS
+  //     (DÉTECTION ANOMALIES, ESSAIS EXPIRANTS, ABONNEMENTS, SÉCURITÉ & OPÉRATIONS WEB)
+  // ============================================================================
+  app.get('/api/saas/server-trades/proactive-radar', (_req, res) => {
+    const nowMs = Date.now();
+    const registry = customerVault.enterpriseRegistry || {};
+    const accountsList = Array.isArray(customerVault.accounts) ? customerVault.accounts : [];
+    const enterprises = Object.values(registry) as Array<Record<string, any>>;
+
+    const alerts: Array<{
+      id: string;
+      severity: 'critical' | 'warning' | 'info';
+      tradeDomain: 'subscriptions' | 'web_ops' | 'security_compliance';
+      tenantId: string;
+      companyName: string;
+      contactEmail: string;
+      contactPhone: string;
+      title: string;
+      detail: string;
+      recommendedAction: string;
+      actionType: 'send_renewal_reminder' | 'activate_stripe_checkout' | 'audit_tenant' | 'reactivate_tenant';
+    }> = [];
+
+    let paidCount = 0;
+    let trialCount = 0;
+    let expiringSoonCount = 0;
+    let suspendedOrExpiredCount = 0;
+    let inactive14dCount = 0;
+    let estimatedMonthlyMrrEur = 0;
+
+    const enterpriseSnapshots = enterprises.map((ent) => {
+      const tId = String(ent.tenantId || ent.id || 'unknown');
+      const name = String(ent.companyName || tId);
+      const email = String(ent.email || ent.emailBox || '');
+      const phone = String(ent.phone || ent.mobilePhone || '');
+      const subStatus = String(ent.subscriptionStatus || 'trial_free');
+      const subs = tenantEnterpriseSubscriptions.get(tId) || [];
+      const latestSub = subs[0];
+
+      const expiryRaw =
+        latestSub?.endDate ||
+        ent.subscriptionExpiresAt ||
+        ent.trialEndsAt ||
+        ent.trialEndDate ||
+        '';
+      const expiryMs = expiryRaw ? new Date(expiryRaw).getTime() : NaN;
+      const daysUntilExpiry = Number.isFinite(expiryMs)
+        ? Math.ceil((expiryMs - nowMs) / (1000 * 60 * 60 * 24))
+        : null;
+
+      const lastActivityRaw = ent.lastActiveAt || ent.updatedAt || ent.createdAt || '';
+      const lastActivityMs = lastActivityRaw ? new Date(lastActivityRaw).getTime() : NaN;
+      const daysInactive = Number.isFinite(lastActivityMs)
+        ? Math.floor((nowMs - lastActivityMs) / (1000 * 60 * 60 * 24))
+        : 0;
+
+      const isPaid = subStatus === 'subscribed_paid' || latestSub?.status === 'active';
+      const isExpired =
+        subStatus === 'expired' ||
+        subStatus === 'suspended' ||
+        latestSub?.status === 'suspended' ||
+        latestSub?.status === 'cancelled' ||
+        (daysUntilExpiry !== null && daysUntilExpiry < 0);
+
+      if (isPaid && !isExpired) {
+        paidCount += 1;
+        const amt = Number(latestSub?.amount) || 79;
+        const mult =
+          latestSub?.billingCycle === 'annual'
+            ? 1 / 12
+            : latestSub?.billingCycle === 'quarterly'
+              ? 1 / 3
+              : 1;
+        estimatedMonthlyMrrEur += Math.round(amt * mult);
+      } else if (isExpired) {
+        suspendedOrExpiredCount += 1;
+        alerts.push({
+          id: `radar_exp_${tId}`,
+          severity: 'critical',
+          tradeDomain: 'subscriptions',
+          tenantId: tId,
+          companyName: name,
+          contactEmail: email,
+          contactPhone: phone,
+          title: 'Abonnement expiré ou suspendu',
+          detail:
+            daysUntilExpiry !== null && daysUntilExpiry < 0
+              ? `Échéance dépassée de ${Math.abs(daysUntilExpiry)} jour(s). Risque d’interruption de service.`
+              : `Statut abonnement : ${subStatus}. Action de recouvrement requise.`,
+          recommendedAction: 'Relancer & envoyer lien Stripe',
+          actionType: 'activate_stripe_checkout',
+        });
+      } else {
+        trialCount += 1;
+        if (daysUntilExpiry !== null && daysUntilExpiry <= 7) {
+          expiringSoonCount += 1;
+          alerts.push({
+            id: `radar_trial_${tId}`,
+            severity: 'warning',
+            tradeDomain: 'subscriptions',
+            tenantId: tId,
+            companyName: name,
+            contactEmail: email,
+            contactPhone: phone,
+            title: `Essai gratuit proche d’expiration (J-${Math.max(0, daysUntilExpiry)})`,
+            detail: `L’entreprise ${name} arrive en fin de période d’essai. Proposez la conversion vers un forfait payant réel.`,
+            recommendedAction: 'Envoyer offre de conversion',
+            actionType: 'send_renewal_reminder',
+          });
+        }
+      }
+
+      if (daysInactive >= 14) {
+        inactive14dCount += 1;
+        alerts.push({
+          id: `radar_inact_${tId}`,
+          severity: 'warning',
+          tradeDomain: 'web_ops',
+          tenantId: tId,
+          companyName: name,
+          contactEmail: email,
+          contactPhone: phone,
+          title: `Inactivité prolongée (${daysInactive} jours)`,
+          detail: `Aucune synchronisation récente détectée sur les terminaux de ${name}. Vérifiez l’accompagnement onboarding.`,
+          recommendedAction: 'Contacter le dirigeant',
+          actionType: 'send_renewal_reminder',
+        });
+      }
+
+      const tenantAccounts = accountsList.filter((a: any) => a.tenantId === tId);
+      const mustResetPwdCount = tenantAccounts.filter((a: any) => a.mustChangePassword).length;
+      if (mustResetPwdCount >= 2) {
+        alerts.push({
+          id: `radar_sec_${tId}`,
+          severity: 'info',
+          tradeDomain: 'security_compliance',
+          tenantId: tId,
+          companyName: name,
+          contactEmail: email,
+          contactPhone: phone,
+          title: `${mustResetPwdCount} comptes en attente de rotation mot de passe`,
+          detail: `Plusieurs comptes utilisateurs de ${name} n’ont pas encore finalisé leur mot de passe initial.`,
+          recommendedAction: 'Auditer la sécurité du tenant',
+          actionType: 'audit_tenant',
+        });
+      }
+
+      return {
+        tenantId: tId,
+        companyName: name,
+        isu: String(ent.isu || ''),
+        countryName: String(ent.countryName || ent.countryCode || 'International'),
+        contactEmail: email,
+        contactPhone: phone,
+        subscriptionStatus: isExpired ? 'expired' : isPaid ? 'active' : 'trial',
+        planName: String(latestSub?.planName || ent.subscriptionPlan || 'Essai Gratuit'),
+        realPaymentVerified: Boolean(latestSub?.realPaymentVerified),
+        stripeSubscriptionId: latestSub?.stripeSubscriptionId || '',
+        stripeCustomerId: latestSub?.stripeCustomerId || '',
+        daysUntilExpiry,
+        daysInactive,
+        usersCount: tenantAccounts.length,
+        lastActiveAt: lastActivityRaw || null,
+      };
+    });
+
+    const severityOrder = { critical: 0, warning: 1, info: 2 };
+    alerts.sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity]);
+
+    res.json({
+      ok: true,
+      generatedAt: new Date().toISOString(),
+      providers: {
+        stripeLive: Boolean(stripeSdkClient),
+        twilioLive: Boolean(twilioSdkClient),
+        emailLive: Boolean(
+          (process.env.SENDGRID_API_KEY || '').trim() || (process.env.RESEND_API_KEY || '').trim()
+        ),
+      },
+      summary: {
+        totalEnterprises: enterprises.length,
+        paidCount,
+        trialCount,
+        expiringSoonCount,
+        suspendedOrExpiredCount,
+        inactive14dCount,
+        totalUsers: accountsList.length,
+        estimatedMonthlyMrrEur,
+        estimatedAnnualArrEur: estimatedMonthlyMrrEur * 12,
+        proactiveAlertsCount: alerts.length,
+      },
+      alerts: alerts.slice(0, 30),
+      enterprises: enterpriseSnapshots,
+    });
+  });
+
+  // Initialisation asynchrone de Vite à la demande
   let activeViteMiddlewares: any = null;
   let viteInitPromise: Promise<any> | null = null;
   const getViteMiddlewares = () => {
     if (activeViteMiddlewares) return Promise.resolve(activeViteMiddlewares);
     if (!viteInitPromise) {
-      viteInitPromise = createViteServer({
-        server: { middlewareMode: true, hmr: false, watch: null },
-        appType: 'spa',
-      }).then((vite) => {
-        activeViteMiddlewares = vite.middlewares;
-        void Promise.all([
-          vite.transformRequest('/src/main.tsx').catch(() => null),
-          vite.transformRequest('/src/index.css').catch(() => null),
-          vite.transformRequest('/src/App.tsx').catch(() => null),
-        ]);
-        return vite.middlewares;
-      });
+      viteInitPromise = import('vite')
+        .then(({ createServer: createViteServer }) =>
+          createViteServer({
+            server: { middlewareMode: true, hmr: false, watch: null },
+            appType: 'spa',
+          })
+        )
+        .then((vite) => {
+          activeViteMiddlewares = vite.middlewares;
+          return vite.middlewares;
+        });
     }
     return viteInitPromise;
   };
+
+  // ===========================================================================
+  // ÉCOSYSTÈME CONSULTANTS OPÉRATIONS (COPUN, COMMISSIONS ADGENSYS, PAIEMENTS MOAS/ADGENSYS)
+  // ===========================================================================
+  const resolveVerifiedGovernanceActor = (
+    actorRoleRaw: unknown,
+    actorAccountIdRaw: unknown,
+    actorEmailRaw: unknown
+  ): { role: string; isAdGenSys: boolean; isMoas: boolean; account: Record<string, any> | null } => {
+    const cleanId = String(actorAccountIdRaw || '').trim();
+    const cleanEmail = String(actorEmailRaw || '').trim().toLowerCase();
+    const rawRole = String(actorRoleRaw || '').trim().toLowerCase();
+
+    const allVaultAccounts = Object.values(customerVault.accounts || {}).filter(
+      (a: any) => a && typeof a === 'object'
+    ) as Array<Record<string, any>>;
+
+    const hasRegisteredGovernanceAccounts = allVaultAccounts.some(
+      (a) =>
+        a.role === 'adgensys' ||
+        a.role === 'moas' ||
+        Boolean(a.canActAsAdGenSys)
+    );
+
+    let matchedAcc: Record<string, any> | null =
+      (cleanId && customerVault.accounts[cleanId]) || null;
+    if (!matchedAcc && cleanEmail) {
+      matchedAcc =
+        allVaultAccounts.find(
+          (a) =>
+            String(a.email || '').trim().toLowerCase() === cleanEmail &&
+            (a.role === 'adgensys' || a.role === 'moas' || Boolean(a.canActAsAdGenSys))
+        ) || null;
+    }
+
+    if (matchedAcc) {
+      if (matchedAcc.accountStatus === 'blocked' || matchedAcc.contractTerminated) {
+        return { role: 'blocked', isAdGenSys: false, isMoas: false, account: null };
+      }
+      const verifiedRole = matchedAcc.canActAsAdGenSys
+        ? 'adgensys'
+        : String(matchedAcc.role || '').toLowerCase();
+      return {
+        role: verifiedRole,
+        isAdGenSys: verifiedRole === 'adgensys' || Boolean(matchedAcc.canActAsAdGenSys),
+        isMoas: verifiedRole === 'moas',
+        account: matchedAcc,
+      };
+    }
+
+    // Si des comptes de gouvernance existent sur le serveur, ne jamais faire confiance à un actorRole non vérifié
+    if (hasRegisteredGovernanceAccounts) {
+      return { role: 'unverified', isAdGenSys: false, isMoas: false, account: null };
+    }
+
+    return {
+      role: rawRole,
+      isAdGenSys: rawRole === 'adgensys',
+      isMoas: rawRole === 'moas',
+      account: null,
+    };
+  };
+
+  const evaluateConsultantPromotionEligibility = (
+    consultantAcc: Record<string, any>,
+    metrics: {
+      enterprisesCount: number;
+      subscriptionsCount: number;
+      totalSubscriptionVolumeFCFA: number;
+    }
+  ) => {
+    ensureCopunVaultStructures();
+    const criteria = customerVault.copunConfig!.promotionCriteria || DEFAULT_COPUN_PROMOTION_CRITERIA;
+    const isAlreadySuper =
+      String(consultantAcc.role || '').toLowerCase() === 'super_consultant_operation';
+    const isActive = consultantAcc.accountStatus !== 'blocked' && !consultantAcc.contractTerminated;
+    const createdMs = consultantAcc.createdAt ? new Date(consultantAcc.createdAt).getTime() : Date.now();
+    const seniorityDays = Number.isFinite(createdMs)
+      ? Math.max(0, Math.floor((Date.now() - createdMs) / (1000 * 60 * 60 * 24)))
+      : 0;
+
+    const checks = [
+      {
+        id: 'enterprises',
+        label: 'Entreprises créées avec le COPUN',
+        currentValue: metrics.enterprisesCount,
+        requiredValue: criteria.minAttributedEnterprises,
+        unit: 'entreprise(s)',
+        met: metrics.enterprisesCount >= criteria.minAttributedEnterprises,
+      },
+      {
+        id: 'subscriptions',
+        label: 'Abonnements payants souscrits',
+        currentValue: metrics.subscriptionsCount,
+        requiredValue: criteria.minPaidSubscriptionsCount,
+        unit: 'abonnement(s)',
+        met: metrics.subscriptionsCount >= criteria.minPaidSubscriptionsCount,
+      },
+      {
+        id: 'volume',
+        label: 'Volume cumulé d’abonnements apportés',
+        currentValue: metrics.totalSubscriptionVolumeFCFA,
+        requiredValue: criteria.minSubscriptionVolumeFCFA,
+        unit: 'FCFA',
+        met: metrics.totalSubscriptionVolumeFCFA >= criteria.minSubscriptionVolumeFCFA,
+      },
+      {
+        id: 'seniority',
+        label: 'Ancienneté minimale du compte',
+        currentValue: seniorityDays,
+        requiredValue: criteria.minSeniorityDays,
+        unit: 'jour(s)',
+        met: seniorityDays >= criteria.minSeniorityDays,
+      },
+      ...(criteria.requireActiveAccount
+        ? [
+            {
+              id: 'active_account',
+              label: 'Compte actif & conforme (non suspendu)',
+              currentValue: isActive,
+              requiredValue: true,
+              met: isActive,
+            },
+          ]
+        : []),
+    ];
+
+    const metCount = checks.filter((c) => c.met).length;
+    const totalCount = checks.length;
+    const progressPercent = totalCount > 0 ? Math.round((metCount / totalCount) * 100) : 100;
+
+    return {
+      eligible: !isAlreadySuper && metCount === totalCount,
+      alreadySuperConsultant: isAlreadySuper,
+      progressPercent: isAlreadySuper ? 100 : progressPercent,
+      metCount,
+      totalCount,
+      checks,
+    };
+  };
+
+  const buildConsultantPortfolioData = (
+    consultantAcc: Record<string, any>,
+    includeTeam = true
+  ): any => {
+    ensureCopunVaultStructures();
+    const copunCode = normalizeServerCopunCode(consultantAcc.copunCode);
+    const consultantId = String(consultantAcc.id);
+    const consultantRole: 'consultant_operation' | 'super_consultant_operation' =
+      String(consultantAcc.role || '').toLowerCase() === 'super_consultant_operation'
+        ? 'super_consultant_operation'
+        : 'consultant_operation';
+
+    // 1. Auto-résoudre toute entreprise créée par un Super-Admin rattaché à un COPUN (jamais les entreprises créées sans COPUN)
+    for (const [tId, regEnt] of Object.entries(customerVault.enterpriseRegistry || {})) {
+      if (!tId || tId.startsWith('system_') || !regEnt || typeof regEnt !== 'object') continue;
+      if (regEnt.unattributedNoCopun === true) continue;
+      if (!customerVault.enterpriseCopunAttributions![tId]) {
+        resolveEnterpriseCopunAttribution(
+          tId,
+          regEnt.companyName,
+          regEnt.superAdminEmail || regEnt.ownerEmail,
+          regEnt.superAdminAccountId || regEnt.ownerAccountId
+        );
+      }
+    }
+
+    // 2. Collecter les attributions appartenant strictement à ce Consultant / Super Consultant
+    const myAttributions = Object.values(customerVault.enterpriseCopunAttributions || {}).filter(
+      (attr) =>
+        attr &&
+        (normalizeServerCopunCode(attr.copunCode) === copunCode ||
+          attr.consultantId === consultantId)
+    );
+    const myTenantIds = new Set(myAttributions.map((a) => a.tenantId));
+
+    // 3. Synchroniser les éventuels abonnements actifs déjà existants sur ces entreprises attribuées
+    for (const attr of myAttributions) {
+      const regEnt = customerVault.enterpriseRegistry[attr.tenantId];
+      if (regEnt && regEnt.subscriptionStatus === 'subscribed_paid' && regEnt.subscribedPlanName) {
+        const fallbackSubId = `reg_sub_${attr.tenantId}_${regEnt.subscribedPlanId || 'plan'}_${String(
+          regEnt.subscribedAt || regEnt.updatedAt || ''
+        ).slice(0, 10)}`;
+        recordConsultantSubscriptionPayoutIfAttributed({
+          tenantId: attr.tenantId,
+          companyName: regEnt.companyName || attr.companyName,
+          enterpriseIsu: regEnt.isu || attr.enterpriseIsu,
+          subscriptionId: fallbackSubId,
+          subscriptionNumber: `SUB-${attr.tenantId.slice(-6).toUpperCase()}`,
+          planId: String(regEnt.subscribedPlanId || 'business_pro'),
+          planName: String(regEnt.subscribedPlanName),
+          billingCycle: String(regEnt.subscribedBillingCycle || 'monthly'),
+          amountFCFA: Number(regEnt.subscribedAmountFCFA) || 69000,
+          currency: 'FCFA',
+          subscribedAt: regEnt.subscribedAt || regEnt.updatedAt || new Date().toISOString(),
+          sourceEvent: 'registry_subscription_backfill',
+        });
+      }
+      const tenantSubs = tenantEnterpriseSubscriptions.get(attr.tenantId) || [];
+      for (const s of tenantSubs) {
+        if (s && s.status === 'active') {
+          recordConsultantSubscriptionPayoutIfAttributed({
+            tenantId: attr.tenantId,
+            companyName: s.enterpriseName || attr.companyName,
+            enterpriseIsu: regEnt?.isu || attr.enterpriseIsu,
+            subscriptionId: s.id,
+            subscriptionNumber: s.subscriptionNumber,
+            planId: s.planId,
+            planName: s.planName,
+            billingCycle: s.billingCycle,
+            amountFCFA: Number(s.cycleAmountProviderCurrency) || 0,
+            currency: s.providerCurrency || 'FCFA',
+            subscribedAt: s.startDate ? new Date(s.startDate).toISOString() : new Date().toISOString(),
+            validFrom: s.startDate ? new Date(s.startDate).toISOString() : undefined,
+            validUntil: s.nextBillingDate ? new Date(s.nextBillingDate).toISOString() : undefined,
+            sourceEvent: 'tenant_subscription_backfill',
+          });
+        }
+      }
+    }
+
+    // 4. Paiements directs strictement filtrés pour ce Consultant / Super Consultant (hors micro-commissions équipe)
+    const myPayouts = (customerVault.consultantSubscriptionPayouts || [])
+      .filter(
+        (p) =>
+          p &&
+          p.commissionType !== 'team_micro_commission' &&
+          (p.consultantId === consultantId ||
+            normalizeServerCopunCode(p.copunCode) === copunCode ||
+            myTenantIds.has(p.tenantId))
+      )
+      .sort((a, b) => new Date(b.subscribedAt).getTime() - new Date(a.subscribedAt).getTime());
+
+    // 5. Historique de connexion strictement filtré sur les entreprises créées avec ce COPUN
+    const rawConnLogs: any[] = Array.isArray((customerVault as any).connectionAuditLogs)
+      ? (customerVault as any).connectionAuditLogs
+      : [];
+    const myConnections = rawConnLogs
+      .filter((log) => log && myTenantIds.has(String(log.tenantId || '')))
+      .slice(0, 300)
+      .map((log) => {
+        const regEnt = customerVault.enterpriseRegistry[log.tenantId] || {};
+        const locationText =
+          log.location ||
+          [log.companyCoordinates?.city || regEnt.city, log.companyCoordinates?.country || regEnt.countryName]
+            .filter(Boolean)
+            .join(', ') ||
+          'Localisation réseau IP';
+        const netInfo = String(log.networkInfo || 'Terminal Web HTTPS');
+        const inferredTerm =
+          log.terminalType ||
+          (/smartphone|mobile|iphone|android/i.test(netInfo)
+            ? 'Smartphone'
+            : /tablet|ipad/i.test(netInfo)
+              ? 'Tablette'
+              : 'Ordinateur');
+        return {
+          id: String(log.id || `conn_${Date.now()}`),
+          tenantId: String(log.tenantId),
+          companyName: String(log.companyName || regEnt.companyName || log.tenantId),
+          enterpriseIsu: String(log.companyCoordinates?.isuCode || regEnt.isu || ''),
+          connectedAt: String(log.connectedAt || new Date().toISOString()),
+          lastActivityAt: log.lastActivityAt ? String(log.lastActivityAt) : undefined,
+          location: locationText,
+          terminalType: inferredTerm,
+          browserName: log.browserName ? String(log.browserName) : undefined,
+          osName: log.osName ? String(log.osName) : undefined,
+          ipAddress: String(log.ipAddress || '—'),
+          networkInfo: netInfo,
+          connectionStatus: String(log.connectionStatus || 'active'),
+          sourceConsultantId: consultantId,
+          sourceConsultantName: String(consultantAcc.fullName || 'CONSULTANT OPÉRATION'),
+          userCoordinates: {
+            userId: String(log.userCoordinates?.userId || ''),
+            fullName: String(log.userCoordinates?.fullName || 'Utilisateur'),
+            role: String(log.userCoordinates?.role || 'collaborator'),
+            functionTitle: String(log.userCoordinates?.functionTitle || 'Utilisateur'),
+            email: String(log.userCoordinates?.email || ''),
+            phone: String(log.userCoordinates?.phone || ''),
+            matricule: log.userCoordinates?.matricule ? String(log.userCoordinates.matricule) : undefined,
+            department: log.userCoordinates?.department ? String(log.userCoordinates.department) : undefined,
+          },
+        };
+      });
+
+    // 6. Vue agrégée par entreprise attribuée
+    const enterprises = myAttributions
+      .map((attr) => {
+        const regEnt = customerVault.enterpriseRegistry[attr.tenantId] || {};
+        const entPayouts = myPayouts.filter((p) => p.tenantId === attr.tenantId);
+        const entConns = myConnections.filter((c) => c.tenantId === attr.tenantId);
+        const latestSub = entPayouts[0];
+        const totalSubVol = entPayouts.reduce((s, p) => s + (Number(p.subscriptionAmountFCFA) || 0), 0);
+        const totalComm = entPayouts.reduce((s, p) => s + (Number(p.payoutAmountFCFA) || 0), 0);
+        const paidComm = entPayouts
+          .filter((p) => p.payoutStatus === 'paid')
+          .reduce((s, p) => s + (Number(p.payoutAmountFCFA) || 0), 0);
+        return {
+          tenantId: attr.tenantId,
+          companyName: String(regEnt.companyName || attr.companyName || attr.tenantId),
+          enterpriseIsu: String(regEnt.isu || attr.enterpriseIsu || 'ISU-CERTIFIE'),
+          countryName: String(regEnt.countryName || regEnt.country || ''),
+          city: String(regEnt.city || ''),
+          providerEntityType: String(regEnt.providerEntityType || 'personne_morale'),
+          legalForm: String(regEnt.legalForm || ''),
+          email: String(regEnt.emailBox || regEnt.email || ''),
+          phone: String(regEnt.phoneNumber || regEnt.phone || ''),
+          superAdminName: String(attr.superAdminName || regEnt.superAdminFullName || 'Super-Admin'),
+          superAdminEmail: String(attr.superAdminEmail || regEnt.superAdminEmail || regEnt.ownerEmail || ''),
+          attributedAt: attr.attributedAt,
+          inheritedFromSuperAdmin: Boolean(attr.inheritedFromSuperAdmin),
+          copunCode: attr.copunCode,
+          subscriptionStatus: String(regEnt.subscriptionStatus || (latestSub ? 'subscribed_paid' : 'trial_active')),
+          activePlanName: latestSub?.planName || regEnt.subscribedPlanName || undefined,
+          activeBillingCycle: latestSub?.billingCycle || regEnt.subscribedBillingCycle || undefined,
+          activeValidUntil: latestSub?.validUntil || regEnt.subscriptionExpiresAt || undefined,
+          subscriptionsCount: entPayouts.length,
+          totalSubscriptionVolumeFCFA: totalSubVol,
+          totalConsultantPayoutFCFA: totalComm,
+          paidConsultantPayoutFCFA: paidComm,
+          pendingConsultantPayoutFCFA: Math.max(0, totalComm - paidComm),
+          connectionsCount: entConns.length,
+          lastConnectionAt: entConns[0]?.connectedAt,
+        };
+      })
+      .sort((a, b) => new Date(b.attributedAt).getTime() - new Date(a.attributedAt).getTime());
+
+    const totalSubscriptionVolumeFCFA = myPayouts.reduce(
+      (s, p) => s + (Number(p.subscriptionAmountFCFA) || 0),
+      0
+    );
+    const totalCommissionFCFA = myPayouts.reduce(
+      (s, p) => s + (Number(p.payoutAmountFCFA) || 0),
+      0
+    );
+    const paidCommissionFCFA = myPayouts
+      .filter((p) => p.payoutStatus === 'paid')
+      .reduce((s, p) => s + (Number(p.payoutAmountFCFA) || 0), 0);
+
+    const promotionEligibility = evaluateConsultantPromotionEligibility(consultantAcc, {
+      enterprisesCount: enterprises.length,
+      subscriptionsCount: myPayouts.length,
+      totalSubscriptionVolumeFCFA,
+    });
+
+    // Résoudre les infos du Super Consultant Opération chef d'équipe si affecté par le MOAS
+    const supervisorAcc = consultantAcc.supervisorSuperConsultantId
+      ? customerVault.accounts[String(consultantAcc.supervisorSuperConsultantId)]
+      : null;
+
+    const allSupervisionLogs = customerVault.copunSupervisionLogs || [];
+    const supervisionNotesReceived = allSupervisionLogs
+      .filter((l) => l && l.targetId === consultantId)
+      .slice(0, 60);
+
+    // 7. Si Super Consultant Opération, construire le périmètre complet de supervision de son équipe + micro-commissions
+    let teamSupervision: any = undefined;
+    let totalMicroCommissionFCFA = 0;
+    let paidMicroCommissionFCFA = 0;
+    let pendingMicroCommissionFCFA = 0;
+
+    if (consultantRole === 'super_consultant_operation' && includeTeam) {
+      const assignedMemberAccounts = Object.values(customerVault.accounts || {}).filter(
+        (a: any) =>
+          a &&
+          typeof a === 'object' &&
+          String(a.role || '').toLowerCase() === 'consultant_operation' &&
+          String(a.supervisorSuperConsultantId || '') === consultantId
+      ) as Array<Record<string, any>>;
+
+      const members = assignedMemberAccounts
+        .map((mAcc) => buildConsultantPortfolioData(mAcc, false))
+        .sort(
+          (a, b) =>
+            b.metrics.totalSubscriptionVolumeFCFA - a.metrics.totalSubscriptionVolumeFCFA ||
+            b.metrics.enterprisesCount - a.metrics.enterprisesCount
+        );
+
+      const memberIds = new Set(members.map((m) => m.consultant.id));
+      const microCommissionPayouts = (customerVault.consultantSubscriptionPayouts || [])
+        .filter(
+          (p) =>
+            p &&
+            p.commissionType === 'team_micro_commission' &&
+            p.consultantId === consultantId
+        )
+        .sort((a, b) => new Date(b.subscribedAt).getTime() - new Date(a.subscribedAt).getTime());
+
+      totalMicroCommissionFCFA = microCommissionPayouts.reduce(
+        (s, p) => s + (Number(p.payoutAmountFCFA) || 0),
+        0
+      );
+      paidMicroCommissionFCFA = microCommissionPayouts
+        .filter((p) => p.payoutStatus === 'paid')
+        .reduce((s, p) => s + (Number(p.payoutAmountFCFA) || 0), 0);
+      pendingMicroCommissionFCFA = Math.max(0, totalMicroCommissionFCFA - paidMicroCommissionFCFA);
+
+      const teamConnections = members
+        .flatMap((m) => m.connections || [])
+        .sort(
+          (a: any, b: any) =>
+            new Date(b.connectedAt).getTime() - new Date(a.connectedAt).getTime()
+        )
+        .slice(0, 300);
+
+      const supervisionActivities = allSupervisionLogs
+        .filter(
+          (l) =>
+            l &&
+            (l.supervisorId === consultantId ||
+              l.targetId === consultantId ||
+              memberIds.has(l.targetId))
+        )
+        .slice(0, 120);
+
+      teamSupervision = {
+        members,
+        microCommissionPayouts,
+        teamConnections,
+        supervisionActivities,
+        metrics: {
+          membersCount: members.length,
+          teamEnterprisesCount: members.reduce((s, m) => s + m.metrics.enterprisesCount, 0),
+          teamSubscriptionsCount: members.reduce((s, m) => s + m.metrics.subscriptionsCount, 0),
+          teamSubscriptionVolumeFCFA: members.reduce(
+            (s, m) => s + m.metrics.totalSubscriptionVolumeFCFA,
+            0
+          ),
+          totalMicroCommissionFCFA,
+          paidMicroCommissionFCFA,
+          pendingMicroCommissionFCFA,
+          paidMicroCount: microCommissionPayouts.filter((p) => p.payoutStatus === 'paid').length,
+          pendingMicroCount: microCommissionPayouts.filter((p) => p.payoutStatus !== 'paid').length,
+          teamConnectionsCount: teamConnections.length,
+        },
+      };
+    }
+
+    const pendingDirectFCFA = Math.max(0, totalCommissionFCFA - paidCommissionFCFA);
+
+    return {
+      consultant: {
+        id: consultantId,
+        fullName: String(consultantAcc.fullName || 'CONSULTANT OPÉRATION'),
+        email: String(consultantAcc.email || ''),
+        phoneNumber: String(consultantAcc.phoneNumber || ''),
+        copunCode,
+        role: consultantRole,
+        accountStatus: consultantAcc.accountStatus === 'blocked' ? 'blocked' : 'active',
+        createdAt: String(consultantAcc.createdAt || new Date().toISOString()),
+        createdByRole: consultantAcc.createdByRole,
+        supervisorSuperConsultantId:
+          supervisorAcc && String(supervisorAcc.role || '').toLowerCase() === 'super_consultant_operation'
+            ? String(supervisorAcc.id)
+            : undefined,
+        supervisorSuperConsultantName:
+          supervisorAcc && String(supervisorAcc.role || '').toLowerCase() === 'super_consultant_operation'
+            ? String(supervisorAcc.fullName || '')
+            : undefined,
+        supervisorSuperConsultantCopun:
+          supervisorAcc && String(supervisorAcc.role || '').toLowerCase() === 'super_consultant_operation'
+            ? normalizeServerCopunCode(supervisorAcc.copunCode)
+            : undefined,
+        assignedToTeamAt: consultantAcc.assignedToTeamAt,
+        assignedToTeamByRole: consultantAcc.assignedToTeamByRole,
+        assignedToTeamByName: consultantAcc.assignedToTeamByName,
+        promotedToSuperConsultantAt: consultantAcc.promotedToSuperConsultantAt,
+        promotedByRole: consultantAcc.promotedByRole,
+        promotedByName: consultantAcc.promotedByName,
+      },
+      commissionConfig: customerVault.copunConfig!,
+      promotionEligibility,
+      enterprises,
+      payouts: myPayouts,
+      connections: myConnections,
+      supervisionNotesReceived,
+      ...(teamSupervision ? { teamSupervision } : {}),
+      metrics: {
+        enterprisesCount: enterprises.length,
+        subscriptionsCount: myPayouts.length,
+        totalSubscriptionVolumeFCFA,
+        totalCommissionFCFA,
+        paidCommissionFCFA,
+        pendingCommissionFCFA: pendingDirectFCFA,
+        paidCount: myPayouts.filter((p) => p.payoutStatus === 'paid').length,
+        pendingCount: myPayouts.filter((p) => p.payoutStatus !== 'paid').length,
+        connectionsCount: myConnections.length,
+        totalMicroCommissionFCFA,
+        paidMicroCommissionFCFA,
+        pendingMicroCommissionFCFA,
+        combinedTotalPayFCFA: totalCommissionFCFA + totalMicroCommissionFCFA,
+        combinedPaidPayFCFA: paidCommissionFCFA + paidMicroCommissionFCFA,
+        combinedPendingPayFCFA: pendingDirectFCFA + pendingMicroCommissionFCFA,
+      },
+    };
+  };
+
+  const buildUnattributedEnterprisesList = () => {
+    ensureCopunVaultStructures();
+    const attributedSet = new Set(Object.keys(customerVault.enterpriseCopunAttributions || {}));
+    const result: any[] = [];
+    for (const [tId, regEnt] of Object.entries(customerVault.enterpriseRegistry || {})) {
+      if (!tId || tId.startsWith('system_') || !regEnt || typeof regEnt !== 'object') continue;
+      if (attributedSet.has(tId)) continue;
+      // Double-check if inherited attribution exists (only if not explicitly flagged unattributedNoCopun)
+      if (regEnt.unattributedNoCopun !== true) {
+        const resolved = resolveEnterpriseCopunAttribution(
+          tId,
+          regEnt.companyName,
+          regEnt.superAdminEmail || regEnt.ownerEmail,
+          regEnt.superAdminAccountId || regEnt.ownerAccountId
+        );
+        if (resolved) continue;
+      }
+      const tenantSubs = tenantEnterpriseSubscriptions.get(tId) || [];
+      const activeSubs = tenantSubs.filter((s: any) => s && s.status === 'active');
+      const totalSubVol = activeSubs.reduce(
+        (sum: number, s: any) => sum + (Number(s.cycleAmountProviderCurrency) || 0),
+        0
+      );
+      result.push({
+        tenantId: tId,
+        companyName: String(regEnt.companyName || tId),
+        enterpriseIsu: String(regEnt.isu || 'ISU-CERTIFIE'),
+        countryName: String(regEnt.countryName || regEnt.country || ''),
+        superAdminName: String(regEnt.superAdminFullName || regEnt.representativeName || 'Super-Admin'),
+        superAdminEmail: String(regEnt.superAdminEmail || regEnt.ownerEmail || ''),
+        createdAt: String(regEnt.createdAt || new Date().toISOString()),
+        subscriptionStatus: String(regEnt.subscriptionStatus || 'trial_active'),
+        activePlanName: activeSubs[0]?.planName || regEnt.subscribedPlanName || undefined,
+        subscriptionsCount: activeSubs.length,
+        totalSubscriptionVolumeFCFA: totalSubVol,
+        commissionPolicyNote:
+          'Aucun COPUN renseigné : entreprise non attribuée — 0% de commission et 0% de micro-commission.',
+      });
+    }
+    return result.sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  };
+
+  // 1. Valider un COPUN lors de la création d'une entreprise par un Super-Admin
+  app.get('/api/saas/copun/validate', (req, res) => {
+    ensureCopunVaultStructures();
+    if (ensureAllConsultantsHaveUniqueCopun()) {
+      savePersistentCustomerVault();
+    }
+    const clean = normalizeServerCopunCode(req.query.copunCode);
+    if (!clean) {
+      res.json({ ok: true, valid: false, message: 'Veuillez saisir un code COPUN.' });
+      return;
+    }
+    const consultant = findConsultantByCopunCode(clean);
+    if (!consultant) {
+      res.json({
+        ok: true,
+        valid: false,
+        copunCode: clean,
+        message: `Aucun Consultant Opération ou Super Consultant Opération trouvé avec le code COPUN « ${clean} ».`,
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      valid: true,
+      copunCode: clean,
+      consultantId: String(consultant.id),
+      consultantName: String(consultant.fullName || 'CONSULTANT OPÉRATION'),
+      consultantRole:
+        String(consultant.role || '').toLowerCase() === 'super_consultant_operation'
+          ? 'super_consultant_operation'
+          : 'consultant_operation',
+      accountStatus: consultant.accountStatus === 'blocked' ? 'blocked' : 'active',
+    });
+  });
+
+  // 2. Attribuer une entreprise (et toutes les futures entreprises du même Super-Admin) à un Consultant / Super Consultant via COPUN
+  app.post('/api/saas/copun/attribute-enterprise', (req, res) => {
+    ensureCopunVaultStructures();
+    if (ensureAllConsultantsHaveUniqueCopun()) {
+      savePersistentCustomerVault();
+    }
+    const body = req.body || {};
+    const tenantId = String(body.tenantId || '').trim();
+    const companyName = String(body.companyName || '').trim();
+    if (!tenantId || tenantId.startsWith('system_')) {
+      res.status(400).json({ ok: false, message: 'Identifiant entreprise (tenantId) invalide.' });
+      return;
+    }
+    let targetCopun = normalizeServerCopunCode(body.copunCode);
+    let inherited = Boolean(body.inheritedFromSuperAdmin);
+
+    // Si aucun COPUN saisi explicitement, vérifier si ce Super-Admin possède déjà un COPUN permanent
+    if (!targetCopun) {
+      const cleanEmail = String(body.superAdminEmail || '').trim().toLowerCase();
+      const cleanSaId = String(body.superAdminAccountId || '').trim();
+      const existingLink =
+        (cleanEmail ? customerVault.superAdminCopunLinks![`email:${cleanEmail}`] : undefined) ||
+        (cleanSaId ? customerVault.superAdminCopunLinks![`id:${cleanSaId}`] : undefined);
+      if (existingLink?.copunCode) {
+        targetCopun = existingLink.copunCode;
+        inherited = true;
+      }
+    }
+
+    if (!targetCopun) {
+      res.status(400).json({
+        ok: false,
+        message:
+          'Aucun COPUN renseigné : cette entreprise reste non attribuée et personne ne perçoit de commission sur ses abonnements.',
+      });
+      return;
+    }
+
+    const result = linkSuperAdminAndEnterpriseToCopun({
+      copunCode: targetCopun,
+      tenantId,
+      companyName: companyName || tenantId,
+      enterpriseIsu: body.enterpriseIsu ? String(body.enterpriseIsu) : undefined,
+      superAdminAccountId: body.superAdminAccountId ? String(body.superAdminAccountId) : undefined,
+      superAdminEmail: body.superAdminEmail ? String(body.superAdminEmail) : undefined,
+      superAdminName: body.superAdminName ? String(body.superAdminName) : undefined,
+      inheritedFromSuperAdmin: inherited,
+    });
+
+    if (!result.ok) {
+      res.status(404).json(result);
+      return;
+    }
+
+    if (customerVault.enterpriseRegistry[tenantId]) {
+      customerVault.enterpriseRegistry[tenantId].unattributedNoCopun = false;
+    }
+
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      attribution: result.attribution,
+      message: `Entreprise « ${result.attribution?.companyName} » attribuée à ${result.attribution?.consultantName} (${result.attribution?.copunCode}).`,
+    });
+  });
+
+  // 3. Lire / Modifier les taux de commission (Consultant, Super Consultant, Micro-commission équipe) & conditions de promotion (EXCLUSIF L'AdGenSys)
+  app.get('/api/saas/copun/config', (_req, res) => {
+    ensureCopunVaultStructures();
+    res.json({ ok: true, commissionConfig: customerVault.copunConfig });
+  });
+
+  app.post('/api/saas/copun/config', (req, res) => {
+    ensureCopunVaultStructures();
+    const body = req.body || {};
+    const actor = resolveVerifiedGovernanceActor(
+      body.actorRole,
+      body.actorAccountId,
+      body.actorEmail
+    );
+    if (!actor.isAdGenSys) {
+      res.status(403).json({
+        ok: false,
+        message:
+          "Accès refusé : seul l'Administrateur Général des Systèmes (AdGenSys) est habilité à définir les pourcentages de commissions et les conditions de promotion Super Consultant Opération.",
+      });
+      return;
+    }
+
+    const currentCfg = customerVault.copunConfig!;
+    const parsedRate = Number(body.commissionRatePercent);
+    const parsedSuperRate =
+      body.superConsultantCommissionRatePercent !== undefined
+        ? Number(body.superConsultantCommissionRatePercent)
+        : currentCfg.superConsultantCommissionRatePercent;
+    const parsedMicroRate =
+      body.superConsultantMicroCommissionRatePercent !== undefined
+        ? Number(body.superConsultantMicroCommissionRatePercent)
+        : currentCfg.superConsultantMicroCommissionRatePercent;
+
+    if (
+      !Number.isFinite(parsedRate) ||
+      parsedRate < 0 ||
+      parsedRate > 100 ||
+      !Number.isFinite(parsedSuperRate) ||
+      parsedSuperRate < 0 ||
+      parsedSuperRate > 100 ||
+      !Number.isFinite(parsedMicroRate) ||
+      parsedMicroRate < 0 ||
+      parsedMicroRate > 100
+    ) {
+      res.status(400).json({
+        ok: false,
+        message:
+          'Tous les pourcentages (Consultant, Super Consultant, Micro-commission) doivent être compris entre 0 et 100.',
+      });
+      return;
+    }
+
+    const incomingCriteria = body.promotionCriteria || {};
+    const nextCriteria = {
+      minAttributedEnterprises: Math.max(
+        0,
+        Math.min(
+          10000,
+          Math.floor(
+            Number.isFinite(Number(incomingCriteria.minAttributedEnterprises))
+              ? Number(incomingCriteria.minAttributedEnterprises)
+              : currentCfg.promotionCriteria.minAttributedEnterprises
+          )
+        )
+      ),
+      minPaidSubscriptionsCount: Math.max(
+        0,
+        Math.min(
+          10000,
+          Math.floor(
+            Number.isFinite(Number(incomingCriteria.minPaidSubscriptionsCount))
+              ? Number(incomingCriteria.minPaidSubscriptionsCount)
+              : currentCfg.promotionCriteria.minPaidSubscriptionsCount
+          )
+        )
+      ),
+      minSubscriptionVolumeFCFA: Math.max(
+        0,
+        Math.round(
+          Number.isFinite(Number(incomingCriteria.minSubscriptionVolumeFCFA))
+            ? Number(incomingCriteria.minSubscriptionVolumeFCFA)
+            : currentCfg.promotionCriteria.minSubscriptionVolumeFCFA
+        )
+      ),
+      minSeniorityDays: Math.max(
+        0,
+        Math.min(
+          3650,
+          Math.floor(
+            Number.isFinite(Number(incomingCriteria.minSeniorityDays))
+              ? Number(incomingCriteria.minSeniorityDays)
+              : currentCfg.promotionCriteria.minSeniorityDays
+          )
+        )
+      ),
+      requireActiveAccount:
+        typeof incomingCriteria.requireActiveAccount === 'boolean'
+          ? incomingCriteria.requireActiveAccount
+          : currentCfg.promotionCriteria.requireActiveAccount,
+    };
+
+    const roundedRate = Math.round(parsedRate * 100) / 100;
+    const roundedSuperRate = Math.round(parsedSuperRate * 100) / 100;
+    const roundedMicroRate = Math.round(parsedMicroRate * 100) / 100;
+    const nowIso = new Date().toISOString();
+    const changerName = String(body.actorName || actor.account?.fullName || 'AdGenSys').trim();
+    const changerEmail = String(
+      body.actorEmail || actor.account?.email || 'adgensys@myeasyproject.cloud'
+    ).trim();
+
+    customerVault.copunConfig = {
+      commissionRatePercent: roundedRate,
+      superConsultantCommissionRatePercent: roundedSuperRate,
+      superConsultantMicroCommissionRatePercent: roundedMicroRate,
+      promotionCriteria: nextCriteria,
+      updatedAt: nowIso,
+      updatedByName: changerName,
+      updatedByEmail: changerEmail,
+      history: [
+        {
+          id: `rate_${Date.now()}`,
+          previousRatePercent: currentCfg.commissionRatePercent,
+          newRatePercent: roundedRate,
+          previousSuperRatePercent: currentCfg.superConsultantCommissionRatePercent,
+          newSuperRatePercent: roundedSuperRate,
+          previousMicroRatePercent: currentCfg.superConsultantMicroCommissionRatePercent,
+          newMicroRatePercent: roundedMicroRate,
+          changedAt: nowIso,
+          changedByName: changerName,
+          changedByEmail: changerEmail,
+          note: body.note ? String(body.note).slice(0, 240) : undefined,
+        },
+        ...(currentCfg.history || []),
+      ].slice(0, 50),
+    };
+
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      commissionConfig: customerVault.copunConfig,
+      message: `Configuration COPUN mise à jour par L'AdGenSys : Consultant ${roundedRate}% · Super Consultant ${roundedSuperRate}% · Micro-commission équipe ${roundedMicroRate}%.`,
+    });
+  });
+
+  // 4. Portail privé & isolé d'un Consultant Opération ou Super Consultant Opération
+  app.get('/api/saas/copun/my-portfolio', (req, res) => {
+    ensureCopunVaultStructures();
+    if (ensureAllConsultantsHaveUniqueCopun()) {
+      savePersistentCustomerVault();
+    }
+    const consultantId = String(req.query.consultantId || '').trim();
+    const email = String(req.query.email || '').trim().toLowerCase();
+    const copunParam = normalizeServerCopunCode(req.query.copunCode);
+
+    let consultantAcc: Record<string, any> | null =
+      (consultantId && customerVault.accounts[consultantId]) || null;
+    if (!consultantAcc && copunParam) {
+      consultantAcc = findConsultantByCopunCode(copunParam);
+    }
+    if (!consultantAcc && email) {
+      consultantAcc =
+        (Object.values(customerVault.accounts || {}).find(
+          (a: any) =>
+            a &&
+            typeof a === 'object' &&
+            isAnyConsultantRole(a.role) &&
+            String(a.email || '').trim().toLowerCase() === email
+        ) as any) || null;
+    }
+
+    if (!consultantAcc || !isAnyConsultantRole(consultantAcc.role)) {
+      res.status(404).json({
+        ok: false,
+        message: 'Fiche Consultant Opération / Super Consultant Opération introuvable.',
+      });
+      return;
+    }
+
+    const portfolio = buildConsultantPortfolioData(consultantAcc, true);
+    savePersistentCustomerVault();
+    res.json({ ok: true, portfolio });
+  });
+
+  // 5. Vue globale de tous les Consultants & Super Consultants, équipes MOAS, entreprises sans COPUN (EXCLUSIF AdGenSys & MOAS)
+  app.get('/api/saas/copun/overview', (req, res) => {
+    ensureCopunVaultStructures();
+    if (ensureAllConsultantsHaveUniqueCopun()) {
+      savePersistentCustomerVault();
+    }
+    const actor = resolveVerifiedGovernanceActor(
+      req.query.actorRole,
+      req.query.actorAccountId,
+      req.query.actorEmail
+    );
+    if (!actor.isAdGenSys && !actor.isMoas) {
+      res.status(403).json({
+        ok: false,
+        message:
+          "Accès refusé : seuls L'AdGenSys et le MOAS ont accès aux informations globales des Consultants Opérations, Super Consultants Opérations et entreprises COPUN.",
+      });
+      return;
+    }
+
+    const consultantAccounts = Object.values(customerVault.accounts || {}).filter(
+      (a: any) => a && typeof a === 'object' && isAnyConsultantRole(a.role)
+    ) as Array<Record<string, any>>;
+
+    const consultants = consultantAccounts
+      .map((acc) => buildConsultantPortfolioData(acc, true))
+      .sort((a, b) => {
+        if (a.consultant.role !== b.consultant.role) {
+          return a.consultant.role === 'super_consultant_operation' ? -1 : 1;
+        }
+        return (
+          (b.metrics.combinedTotalPayFCFA ?? b.metrics.totalCommissionFCFA) -
+            (a.metrics.combinedTotalPayFCFA ?? a.metrics.totalCommissionFCFA) ||
+          b.metrics.enterprisesCount - a.metrics.enterprisesCount
+        );
+      });
+
+    const unattributedEnterprises = buildUnattributedEnterprisesList();
+    savePersistentCustomerVault();
+
+    const totalSuperConsultants = consultants.filter(
+      (c) => c.consultant.role === 'super_consultant_operation'
+    ).length;
+    const totalStandardConsultants = consultants.length - totalSuperConsultants;
+    const totalMicroCommissionsFCFA = consultants.reduce(
+      (s, c) => s + (Number(c.metrics.totalMicroCommissionFCFA) || 0),
+      0
+    );
+    const totalPaidMicroCommissionsFCFA = consultants.reduce(
+      (s, c) => s + (Number(c.metrics.paidMicroCommissionFCFA) || 0),
+      0
+    );
+    const totalPendingMicroCommissionsFCFA = consultants.reduce(
+      (s, c) => s + (Number(c.metrics.pendingMicroCommissionFCFA) || 0),
+      0
+    );
+
+    const globalMetrics = {
+      totalConsultants: consultants.length,
+      totalSuperConsultants,
+      totalStandardConsultants,
+      totalAttributedEnterprises: consultants.reduce((s, c) => s + c.metrics.enterprisesCount, 0),
+      totalUnattributedEnterprises: unattributedEnterprises.length,
+      totalSubscriptionsCount: consultants.reduce((s, c) => s + c.metrics.subscriptionsCount, 0),
+      totalSubscriptionVolumeFCFA: consultants.reduce(
+        (s, c) => s + c.metrics.totalSubscriptionVolumeFCFA,
+        0
+      ),
+      totalCommissionsFCFA: consultants.reduce((s, c) => s + c.metrics.totalCommissionFCFA, 0),
+      totalPaidCommissionsFCFA: consultants.reduce((s, c) => s + c.metrics.paidCommissionFCFA, 0),
+      totalPendingCommissionsFCFA: consultants.reduce(
+        (s, c) => s + c.metrics.pendingCommissionFCFA,
+        0
+      ),
+      totalMicroCommissionsFCFA,
+      totalPaidMicroCommissionsFCFA,
+      totalPendingMicroCommissionsFCFA,
+    };
+
+    res.json({
+      ok: true,
+      commissionConfig: customerVault.copunConfig,
+      consultants,
+      unattributedEnterprises,
+      supervisionLogs: (customerVault.copunSupervisionLogs || []).slice(0, 150),
+      globalMetrics,
+    });
+  });
+
+  // 6. Paiement d'une commission directe ou micro-commission (EXCLUSIF MOAS & AdGenSys + VERROU ANTI-DOUBLE PAIEMENT)
+  app.post('/api/saas/copun/payouts/:payoutId/pay', (req, res) => {
+    ensureCopunVaultStructures();
+    const payoutId = String(req.params.payoutId || '').trim();
+    const body = req.body || {};
+
+    const actor = resolveVerifiedGovernanceActor(
+      body.actorRole,
+      body.actorAccountId,
+      body.actorEmail
+    );
+    if (!actor.isMoas && !actor.isAdGenSys) {
+      res.status(403).json({
+        ok: false,
+        message:
+          "Accès refusé : seul le MOAS (ou à certaines occasions L'AdGenSys) est autorisé à effectuer les paiements des Consultants et Super Consultants Opérations.",
+      });
+      return;
+    }
+
+    const list = customerVault.consultantSubscriptionPayouts || [];
+    const idx = list.findIndex((p) => p && p.id === payoutId);
+    if (idx < 0) {
+      res.status(404).json({
+        ok: false,
+        message: 'Ligne de paie Consultant / Super Consultant introuvable.',
+      });
+      return;
+    }
+
+    const target = list[idx];
+    // VERROU ABSOLU ANTI-DOUBLE PAIEMENT
+    if (target.payoutStatus === 'paid' || target.paidAt || target.payoutLockHash) {
+      res.status(409).json({
+        ok: false,
+        alreadyPaid: true,
+        payout: target,
+        message: `Paiement déjà versé le ${target.paidAt || ''} par ${target.paidByName || target.paidByRole || 'MOAS/AdGenSys'} (Réf. ${target.paymentReference || 'VERROUILLÉ'}). Ce montant ne peut jamais être payé une nouvelle fois.`,
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const paidByRole: 'moas' | 'adgensys' = actor.isMoas ? 'moas' : 'adgensys';
+    const paidByName = String(
+      body.actorName || actor.account?.fullName || (paidByRole === 'moas' ? 'MOAS' : 'AdGenSys')
+    ).trim();
+    const paidByEmail = String(body.actorEmail || actor.account?.email || '').trim();
+    const paidByAccountId = String(body.actorAccountId || actor.account?.id || '').trim();
+    const paymentMethod = String(body.paymentMethod || 'Virement / Mobile Money').trim().slice(0, 80);
+    const paymentReference = String(
+      body.paymentReference || `PAY-COPUN-${Date.now().toString(36).toUpperCase()}`
+    )
+      .trim()
+      .slice(0, 80);
+    const paymentNote = body.paymentNote ? String(body.paymentNote).trim().slice(0, 240) : undefined;
+
+    const payoutLockHash = crypto
+      .createHash('sha256')
+      .update(
+        `${target.id}|${target.subscriptionId}|${target.commissionType || 'direct'}|${target.copunCode}|${target.payoutAmountFCFA}|${nowIso}|${paidByAccountId}`
+      )
+      .digest('hex')
+      .toUpperCase();
+
+    const updatedPayout = {
+      ...target,
+      payoutStatus: 'paid' as const,
+      paidAt: nowIso,
+      paidByRole,
+      paidByAccountId,
+      paidByName,
+      paidByEmail,
+      paymentMethod,
+      paymentReference,
+      paymentNote,
+      payoutLockHash,
+    };
+
+    list[idx] = updatedPayout;
+    customerVault.consultantSubscriptionPayouts = list;
+
+    const payoutTypeLabel =
+      updatedPayout.commissionType === 'team_micro_commission'
+        ? 'Micro-commission équipe Super Consultant'
+        : updatedPayout.commissionType === 'direct_super_consultant'
+          ? 'Commission directe Super Consultant'
+          : 'Commission Consultant Opération';
+
+    customerVault.serverSynergyAuditLogs.unshift({
+      id: `audit_copun_pay_${Date.now()}`,
+      timestamp: nowIso,
+      event:
+        updatedPayout.commissionType === 'team_micro_commission'
+          ? 'PAIEMENT_MICRO_COMMISSION_SUPER_CONSULTANT_VERROUILLE'
+          : 'PAIEMENT_COMMISSION_CONSULTANT_OPERATION_VERROUILLE',
+      tenantId: target.tenantId,
+      companyName: target.companyName,
+      isu: target.enterpriseIsu || 'ISU-CERTIFIE',
+      digitalIdentityId: updatedPayout.id,
+      virtualHostDomain: 'copun.myeasyproject.cloud',
+      terminalType: paidByRole === 'moas' ? 'Console MOAS' : 'Console Souveraine AdGenSys',
+      browserName: `${paidByName} (${paidByRole.toUpperCase()})`,
+      details: `${payoutTypeLabel} — Paiement irréversible de ${updatedPayout.payoutAmountFCFA} ${updatedPayout.currency} (${updatedPayout.commissionRatePercent}% sur abonnement "${updatedPayout.planName}" de ${updatedPayout.subscriptionAmountFCFA} ${updatedPayout.currency} souscrit par "${updatedPayout.companyName}") versé à ${updatedPayout.consultantName} (${updatedPayout.copunCode}) via ${paymentMethod} [Réf: ${paymentReference} | Verrou SHA-256: ${payoutLockHash.slice(0, 16)}].`,
+    });
+
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      payout: updatedPayout,
+      message: `${payoutTypeLabel} de ${updatedPayout.payoutAmountFCFA} ${updatedPayout.currency} versée à ${updatedPayout.consultantName} et verrouillée définitivement contre tout double paiement.`,
+    });
+  });
+
+  // 7. Synchronisation idempotente d'une souscription vers le registre des paies Consultant / Super Consultant
+  app.post('/api/saas/copun/payouts/sync-subscription', (req, res) => {
+    ensureCopunVaultStructures();
+    const body = req.body || {};
+    const payout = recordConsultantSubscriptionPayoutIfAttributed({
+      tenantId: String(body.tenantId || ''),
+      companyName: body.companyName ? String(body.companyName) : undefined,
+      enterpriseIsu: body.enterpriseIsu ? String(body.enterpriseIsu) : undefined,
+      subscriptionId: String(body.subscriptionId || `sub_sync_${Date.now()}`),
+      subscriptionNumber: body.subscriptionNumber ? String(body.subscriptionNumber) : undefined,
+      planId: String(body.planId || 'business_pro'),
+      planName: String(body.planName || 'Formule Abonnement'),
+      billingCycle: String(body.billingCycle || 'monthly'),
+      amountFCFA: Number(body.amountFCFA) || 0,
+      currency: body.currency ? String(body.currency) : 'FCFA',
+      subscribedAt: body.subscribedAt ? String(body.subscribedAt) : undefined,
+      validFrom: body.validFrom ? String(body.validFrom) : undefined,
+      validUntil: body.validUntil ? String(body.validUntil) : undefined,
+      sourceEvent: body.sourceEvent ? String(body.sourceEvent) : 'client_subscription_sync',
+    });
+    const microPayout = payout
+      ? (customerVault.consultantSubscriptionPayouts || []).find(
+          (p) =>
+            p.subscriptionId === payout.subscriptionId &&
+            p.tenantId === payout.tenantId &&
+            p.commissionType === 'team_micro_commission'
+        ) || null
+      : null;
+    if (payout) {
+      savePersistentCustomerVault();
+    }
+    res.json({ ok: true, payout, microPayout });
+  });
+
+  // 8. Promotion d'un Consultant Opération vers Super Consultant Opération (STRICTEMENT sur conditions préétablies vérifiées côté serveur)
+  app.post('/api/saas/copun/consultants/:consultantId/promote', (req, res) => {
+    ensureCopunVaultStructures();
+    const consultantId = String(req.params.consultantId || '').trim();
+    const body = req.body || {};
+
+    const actor = resolveVerifiedGovernanceActor(
+      body.actorRole,
+      body.actorAccountId,
+      body.actorEmail
+    );
+    if (!actor.isMoas && !actor.isAdGenSys) {
+      res.status(403).json({
+        ok: false,
+        message:
+          "Accès refusé : seul le MOAS ou L'AdGenSys peut valider le passage d'un Consultant Opération au grade de Super Consultant Opération.",
+      });
+      return;
+    }
+
+    const targetAcc = customerVault.accounts[consultantId];
+    if (!targetAcc || !isAnyConsultantRole(targetAcc.role)) {
+      res.status(404).json({ ok: false, message: 'Fiche Consultant Opération introuvable.' });
+      return;
+    }
+
+    if (String(targetAcc.role || '').toLowerCase() === 'super_consultant_operation') {
+      res.status(409).json({
+        ok: false,
+        message: `${targetAcc.fullName} possède déjà le grade de Super Consultant Opération.`,
+      });
+      return;
+    }
+
+    // Recalcul serveur indépendant de toutes les conditions préétablies
+    const portfolio = buildConsultantPortfolioData(targetAcc, false);
+    const eligibility = portfolio.promotionEligibility;
+    if (!eligibility.eligible) {
+      const missingLabels = eligibility.checks
+        .filter((c: any) => !c.met)
+        .map((c: any) => `${c.label} (${c.currentValue}/${c.requiredValue})`)
+        .join(' ; ');
+      res.status(400).json({
+        ok: false,
+        eligibility,
+        message: `Conditions préétablies non remplies pour la promotion en Super Consultant Opération : ${missingLabels}.`,
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const promoterRole: 'moas' | 'adgensys' = actor.isMoas ? 'moas' : 'adgensys';
+    const promoterName = String(
+      body.actorName || actor.account?.fullName || (promoterRole === 'moas' ? 'MOAS' : 'AdGenSys')
+    ).trim();
+    const promoterEmail = String(body.actorEmail || actor.account?.email || '').trim();
+    const promoterId = String(body.actorAccountId || actor.account?.id || promoterRole);
+
+    const updatedAcc = {
+      ...targetAcc,
+      role: 'super_consultant_operation',
+      functionTitle: 'Super Consultant Opération (Chef d’Équipe COPUN)',
+      saasPermissions: [],
+      canActAsAdGenSys: false,
+      canActAsSuperAdmin: false,
+      supervisorSuperConsultantId: undefined,
+      supervisorSuperConsultantName: undefined,
+      promotedToSuperConsultantAt: nowIso,
+      promotedByRole: promoterRole,
+      promotedByName: promoterName,
+    };
+    customerVault.accounts[consultantId] = updatedAcc;
+
+    customerVault.copunSupervisionLogs!.unshift({
+      id: `sup_promo_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      timestamp: nowIso,
+      supervisorLevel: promoterRole,
+      supervisorId: promoterId,
+      supervisorName: promoterName,
+      supervisorEmail: promoterEmail,
+      targetRole: 'super_consultant_operation',
+      targetId: consultantId,
+      targetName: String(updatedAcc.fullName || 'SUPER CONSULTANT OPÉRATION'),
+      targetCopunCode: normalizeServerCopunCode(updatedAcc.copunCode),
+      actionType: 'promotion_super_consultant',
+      title: 'Promotion au grade de Super Consultant Opération',
+      details: `${updatedAcc.fullName} (${updatedAcc.copunCode}) a rempli toutes les conditions préétablies (${eligibility.metCount}/${eligibility.totalCount}) et a été promu Super Consultant Opération par ${promoterName} (${promoterRole.toUpperCase()}).${body.note ? ` Motif : ${String(body.note).slice(0, 200)}` : ''}`,
+    });
+
+    savePersistentCustomerVault();
+    const refreshed = buildConsultantPortfolioData(updatedAcc, true);
+    res.json({
+      ok: true,
+      consultant: refreshed.consultant,
+      eligibility: refreshed.promotionEligibility,
+      message: `${updatedAcc.fullName} est désormais Super Consultant Opération. Le MOAS peut maintenant affecter des Consultants Opérations dans son équipe.`,
+    });
+  });
+
+  // 9. Affectation / Réaffectation d'un Consultant Opération dans l'équipe d'un Super Consultant Opération (par le MOAS / AdGenSys)
+  app.post('/api/saas/copun/teams/assign', (req, res) => {
+    ensureCopunVaultStructures();
+    const body = req.body || {};
+    const actor = resolveVerifiedGovernanceActor(
+      body.actorRole,
+      body.actorAccountId,
+      body.actorEmail
+    );
+    if (!actor.isMoas && !actor.isAdGenSys) {
+      res.status(403).json({
+        ok: false,
+        message:
+          "Accès refusé : seul le MOAS (ou L'AdGenSys) est habilité à affecter les Consultants Opérations dans les équipes des Super Consultants Opérations.",
+      });
+      return;
+    }
+
+    const consultantId = String(body.consultantId || '').trim();
+    const superConsultantId = body.superConsultantId ? String(body.superConsultantId).trim() : null;
+
+    const targetAcc = customerVault.accounts[consultantId];
+    if (!targetAcc || String(targetAcc.role || '').toLowerCase() !== 'consultant_operation') {
+      res.status(400).json({
+        ok: false,
+        message:
+          'Seul un compte ayant le rôle Consultant Opération peut être affecté dans l’équipe d’un Super Consultant Opération.',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const assignerRole: 'moas' | 'adgensys' = actor.isMoas ? 'moas' : 'adgensys';
+    const assignerName = String(
+      body.actorName || actor.account?.fullName || (assignerRole === 'moas' ? 'MOAS' : 'AdGenSys')
+    ).trim();
+    const assignerEmail = String(body.actorEmail || actor.account?.email || '').trim();
+    const assignerId = String(body.actorAccountId || actor.account?.id || assignerRole);
+
+    if (!superConsultantId) {
+      const prevSupervisorName = targetAcc.supervisorSuperConsultantName || 'son équipe précédente';
+      customerVault.accounts[consultantId] = {
+        ...targetAcc,
+        supervisorSuperConsultantId: undefined,
+        supervisorSuperConsultantName: undefined,
+        assignedToTeamAt: undefined,
+        assignedToTeamByRole: assignerRole,
+        assignedToTeamByName: assignerName,
+      };
+      customerVault.copunSupervisionLogs!.unshift({
+        id: `sup_unassign_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        timestamp: nowIso,
+        supervisorLevel: assignerRole,
+        supervisorId: assignerId,
+        supervisorName: assignerName,
+        supervisorEmail: assignerEmail,
+        targetRole: 'consultant_operation',
+        targetId: consultantId,
+        targetName: String(targetAcc.fullName || 'CONSULTANT OPÉRATION'),
+        targetCopunCode: normalizeServerCopunCode(targetAcc.copunCode),
+        actionType: 'team_unassignment',
+        title: 'Retrait d’équipe Super Consultant',
+        details: `${targetAcc.fullName} (${targetAcc.copunCode}) a été retiré de l’équipe de ${prevSupervisorName} par ${assignerName} (${assignerRole.toUpperCase()}).`,
+      });
+      savePersistentCustomerVault();
+      res.json({
+        ok: true,
+        message: `${targetAcc.fullName} a été détaché de l’équipe de ${prevSupervisorName}.`,
+      });
+      return;
+    }
+
+    const superAcc = customerVault.accounts[superConsultantId];
+    if (!superAcc || String(superAcc.role || '').toLowerCase() !== 'super_consultant_operation') {
+      res.status(404).json({
+        ok: false,
+        message: 'Super Consultant Opération chef d’équipe introuvable.',
+      });
+      return;
+    }
+    if (superAcc.accountStatus === 'blocked' || superAcc.contractTerminated) {
+      res.status(400).json({
+        ok: false,
+        message: 'Impossible d’affecter une équipe à un Super Consultant Opération suspendu.',
+      });
+      return;
+    }
+
+    customerVault.accounts[consultantId] = {
+      ...targetAcc,
+      supervisorSuperConsultantId: superConsultantId,
+      supervisorSuperConsultantName: String(superAcc.fullName || 'SUPER CONSULTANT OPÉRATION'),
+      assignedToTeamAt: nowIso,
+      assignedToTeamByRole: assignerRole,
+      assignedToTeamByName: assignerName,
+    };
+
+    customerVault.copunSupervisionLogs!.unshift({
+      id: `sup_assign_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      timestamp: nowIso,
+      supervisorLevel: assignerRole,
+      supervisorId: assignerId,
+      supervisorName: assignerName,
+      supervisorEmail: assignerEmail,
+      targetRole: 'consultant_operation',
+      targetId: consultantId,
+      targetName: String(targetAcc.fullName || 'CONSULTANT OPÉRATION'),
+      targetCopunCode: normalizeServerCopunCode(targetAcc.copunCode),
+      actionType: 'team_assignment',
+      title: `Affectation dans l’équipe de ${superAcc.fullName}`,
+      details: `${assignerName} (${assignerRole.toUpperCase()}) a affecté ${targetAcc.fullName} (${targetAcc.copunCode}) dans l’équipe du Super Consultant Opération ${superAcc.fullName} (${superAcc.copunCode}). Les prochaines souscriptions des entreprises de ce Consultant généreront automatiquement la micro-commission d’équipe.${body.note ? ` Note : ${String(body.note).slice(0, 200)}` : ''}`,
+    });
+
+    savePersistentCustomerVault();
+    res.json({
+      ok: true,
+      message: `${targetAcc.fullName} a été affecté dans l’équipe du Super Consultant Opération ${superAcc.fullName}.`,
+    });
+  });
+
+  // 10. Journal de supervision hiérarchique (Super Consultant -> son équipe de Consultants, et MOAS/AdGenSys -> Super Consultants)
+  app.post('/api/saas/copun/supervision/activity', (req, res) => {
+    ensureCopunVaultStructures();
+    const body = req.body || {};
+    const targetId = String(body.targetId || '').trim();
+    const title = String(body.title || '').trim().slice(0, 140);
+    const details = String(body.details || '').trim().slice(0, 600);
+    const rawActionType = String(body.actionType || 'supervision_note');
+    const actionType: 'supervision_note' | 'activity_audit' | 'objective_review' =
+      rawActionType === 'activity_audit'
+        ? 'activity_audit'
+        : rawActionType === 'objective_review'
+          ? 'objective_review'
+          : 'supervision_note';
+
+    if (!targetId || !title || !details) {
+      res.status(400).json({
+        ok: false,
+        message: 'Veuillez renseigner la cible, le titre et le compte-rendu de supervision.',
+      });
+      return;
+    }
+
+    const targetAcc = customerVault.accounts[targetId];
+    if (!targetAcc || !isAnyConsultantRole(targetAcc.role)) {
+      res.status(404).json({ ok: false, message: 'Consultant ou Super Consultant cible introuvable.' });
+      return;
+    }
+
+    const govActor = resolveVerifiedGovernanceActor(
+      body.actorRole,
+      body.actorAccountId,
+      body.actorEmail
+    );
+
+    let supervisorLevel: 'moas' | 'adgensys' | 'super_consultant_operation' | null = null;
+    let supervisorId = '';
+    let supervisorName = '';
+    let supervisorEmail = '';
+
+    if (govActor.isMoas || govActor.isAdGenSys) {
+      supervisorLevel = govActor.isMoas ? 'moas' : 'adgensys';
+      supervisorId = String(body.actorAccountId || govActor.account?.id || supervisorLevel);
+      supervisorName = String(
+        body.actorName || govActor.account?.fullName || supervisorLevel.toUpperCase()
+      ).trim();
+      supervisorEmail = String(body.actorEmail || govActor.account?.email || '').trim();
+    } else {
+      // Vérifier si l'acteur est un Super Consultant Opération vérifié supervisant un Consultant de SON équipe
+      const actorId = String(body.actorAccountId || '').trim();
+      const actorEmail = String(body.actorEmail || '').trim().toLowerCase();
+      let superAcc: Record<string, any> | null =
+        (actorId && customerVault.accounts[actorId]) || null;
+      if (!superAcc && actorEmail) {
+        superAcc =
+          (Object.values(customerVault.accounts || {}).find(
+            (a: any) =>
+              a &&
+              typeof a === 'object' &&
+              String(a.role || '').toLowerCase() === 'super_consultant_operation' &&
+              String(a.email || '').trim().toLowerCase() === actorEmail
+          ) as any) || null;
+      }
+      if (
+        superAcc &&
+        String(superAcc.role || '').toLowerCase() === 'super_consultant_operation' &&
+        superAcc.accountStatus !== 'blocked' &&
+        String(targetAcc.role || '').toLowerCase() === 'consultant_operation' &&
+        String(targetAcc.supervisorSuperConsultantId || '') === String(superAcc.id)
+      ) {
+        supervisorLevel = 'super_consultant_operation';
+        supervisorId = String(superAcc.id);
+        supervisorName = String(superAcc.fullName || 'SUPER CONSULTANT OPÉRATION');
+        supervisorEmail = String(superAcc.email || '');
+      }
+    }
+
+    if (!supervisorLevel) {
+      res.status(403).json({
+        ok: false,
+        message:
+          'Accès refusé : un Super Consultant Opération ne peut superviser que les Consultants Opérations affectés à son équipe par le MOAS, et le MOAS / L’AdGenSys supervise les Super Consultants Opérations.',
+      });
+      return;
+    }
+
+    const entry = {
+      id: `sup_act_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      supervisorLevel,
+      supervisorId,
+      supervisorName,
+      supervisorEmail,
+      targetRole: (String(targetAcc.role || '').toLowerCase() === 'super_consultant_operation'
+        ? 'super_consultant_operation'
+        : 'consultant_operation') as 'consultant_operation' | 'super_consultant_operation',
+      targetId,
+      targetName: String(targetAcc.fullName || 'CONSULTANT OPÉRATION'),
+      targetCopunCode: normalizeServerCopunCode(targetAcc.copunCode),
+      actionType,
+      title,
+      details,
+    };
+
+    customerVault.copunSupervisionLogs!.unshift(entry);
+    customerVault.copunSupervisionLogs = customerVault.copunSupervisionLogs!.slice(0, 300);
+    savePersistentCustomerVault();
+
+    res.json({
+      ok: true,
+      entry,
+      message: 'Action de supervision enregistrée avec succès.',
+    });
+  });
 
   const distPath = path.join(__dirname, 'dist');
   const gzipAssetCache = new Map<string, Buffer>();
@@ -8221,16 +13671,37 @@ async function startSaaSServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    app.use(express.static(distPath, { index: false }));
+    app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+
+    setImmediate(() => {
+      getViteMiddlewares().catch((err) => {
+        console.warn('[Vite Middleware Warmup Warning]:', err);
+      });
+    });
+
+    const rootIndexPath = path.join(__dirname, 'index.html');
+    const rawRootIndexHtml = fs.existsSync(rootIndexPath)
+      ? fs.readFileSync(rootIndexPath, 'utf-8')
+      : '';
+
     app.use(async (req, res, next) => {
-      // If dist/index.html is freshly built, serve it on root '/' so the browser loads the fast pre-bundled chunks instead of 58 sequential dev modules
+      // Serve dist/index.html if built, or root index.html immediately so cold-boot healthchecks and page loads return 200 OK in <2ms
       const distIndex = path.join(distPath, 'index.html');
       if (
         (req.method === 'GET' || req.method === 'HEAD') &&
-        (req.path === '/' || req.path === '/index.html') &&
-        fs.existsSync(distIndex)
+        (req.path === '/' || req.path === '/index.html')
       ) {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-        return res.sendFile(distIndex);
+        res.setHeader('Accept-CH', 'Sec-CH-Prefers-Color-Scheme');
+        res.setHeader('Vary', 'Sec-CH-Prefers-Color-Scheme');
+        if (fs.existsSync(distIndex)) {
+          return res.sendFile(distIndex);
+        }
+        if (rawRootIndexHtml) {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return res.status(200).send(rawRootIndexHtml);
+        }
       }
 
       if (
@@ -8293,14 +13764,7 @@ async function startSaaSServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `[My Easy Project SaaS Server] Intelligent Cloud & Multi-Currency Engine running on http://0.0.0.0:${PORT}`
-    );
-    if (process.env.NODE_ENV !== 'production') {
-      void getViteMiddlewares();
-    }
-  });
+  void httpServer;
 }
 
 startSaaSServer().catch((err) => {

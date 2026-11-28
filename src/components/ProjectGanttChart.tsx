@@ -1,6 +1,7 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import {
   Activity,
+  AlertOctagon,
   AlertTriangle,
   ArrowRight,
   Calendar,
@@ -9,13 +10,16 @@ import {
   ChevronUp,
   Clock,
   Download,
+  Eye,
   FileEdit,
   Flag,
   FolderKanban,
   GitBranch,
   Layers,
+  Lock,
   Plus,
   RefreshCw,
+  Route,
   Search,
   Sliders,
   Sparkles,
@@ -35,6 +39,8 @@ export interface ProjectGanttChartProps {
   currency: Currency;
   companyName?: string;
   companyLogo?: string;
+  initialSelectedProjectId?: string;
+  initialHighlightCpm?: boolean;
   onOpenExecutionPlan?: (project: any) => void;
   onExportExecutionPlanPdf?: (project: any) => void;
   onUpdateProject?: (updatedProject: any, auditReason?: string) => void;
@@ -64,6 +70,13 @@ interface ComputedGanttStep {
   status: 'completed' | 'in_progress' | 'upcoming';
   isMilestoneReached: boolean;
   isCriticalPath: boolean;
+  isBlockingTask: boolean;
+  blockedPhaseNumbers: number[];
+  earlyStartDay: number;
+  earlyFinishDay: number;
+  lateStartDay: number;
+  lateFinishDay: number;
+  totalFloatDays: number;
   slackDays: number;
   dependsOnPhase: number | null;
   isBehindSchedule: boolean;
@@ -130,12 +143,16 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
   currency,
   companyName = 'MY EASY PROJECT',
   companyLogo,
+  initialSelectedProjectId,
+  initialHighlightCpm = false,
   onOpenExecutionPlan,
   onExportExecutionPlanPdf,
   onUpdateProject,
   onEditProject,
 }) => {
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('first');
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(
+    initialSelectedProjectId || 'first'
+  );
   const [viewMode, setViewMode] = useState<'single_project' | 'portfolio_master'>('single_project');
   const [tradeLeaderFilter, setTradeLeaderFilter] = useState<string>('all');
   const [phaseStatusFilter, setPhaseStatusFilter] = useState<
@@ -143,9 +160,23 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
   >('all');
   const [phaseSearchQuery, setPhaseSearchQuery] = useState<string>('');
   const [zoomScale, setZoomScale] = useState<'weeks' | 'months' | 'milestones'>('weeks');
+  const [highlightCpmOverlay, setHighlightCpmOverlay] = useState<boolean>(initialHighlightCpm);
   const [showCriticalPathOnly, setShowCriticalPathOnly] = useState<boolean>(false);
   const [showProactiveCopilot, setShowProactiveCopilot] = useState<boolean>(true);
   const [isCollapsed, setIsCollapsed] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (initialSelectedProjectId) {
+      setSelectedProjectId(initialSelectedProjectId);
+      setViewMode('single_project');
+    }
+  }, [initialSelectedProjectId]);
+
+  useEffect(() => {
+    if (initialHighlightCpm) {
+      setHighlightCpmOverlay(true);
+    }
+  }, [initialHighlightCpm]);
   const [editingPhaseIndex, setEditingPhaseIndex] = useState<number | null>(null);
   const [editPhaseTitle, setEditPhaseTitle] = useState<string>('');
   const [editPhaseTrade, setEditPhaseTrade] = useState<string>('');
@@ -171,6 +202,25 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
     previewProgressPct: number;
   } | null>(null);
   const [lastGanttDragNotice, setLastGanttDragNotice] = useState<string>('');
+  const [localStepOverrides, setLocalStepOverrides] = useState<
+    Record<
+      string,
+      {
+        startDayOffset?: number;
+        durationDays?: number;
+        startDate?: string;
+        endDate?: string;
+        progressPct?: number;
+      }
+    >
+  >(() => {
+    try {
+      const raw = localStorage.getItem('mep_gantt_phase_overrides_v1');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
   const [realtimeSyncPulse, setRealtimeSyncPulse] = useState<{
     syncedAt: string;
     actor: string;
@@ -277,6 +327,9 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
         projectedDelayDays: 0,
         projectedCompletionDateFormatted: '',
         criticalPhasesCount: 0,
+        blockingTasksCount: 0,
+        criticalChainSequence: '',
+        cpmTotalDurationDays: 0,
         behindScheduleCount: 0,
         resourceConflictsCount: 0,
         tradeLeaders: [] as string[],
@@ -299,7 +352,22 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
       };
     }
 
-    const rawSteps = buildFallbackStructuredSteps(activeProject);
+    const rawSteps = buildFallbackStructuredSteps(activeProject).map((st, idx) => {
+      const overrideKey = `${activeProject.id}::${idx}`;
+      const ov = localStepOverrides[overrideKey];
+      if (!ov) return st;
+      return {
+        ...st,
+        startDayOffset:
+          typeof ov.startDayOffset === 'number' ? ov.startDayOffset : st.startDayOffset,
+        duration:
+          typeof ov.durationDays === 'number' ? `${ov.durationDays} jours` : st.duration,
+        startDate: ov.startDate || st.startDate,
+        endDate: ov.endDate || st.endDate,
+        progressPct:
+          typeof ov.progressPct === 'number' ? ov.progressPct : st.progressPct,
+      };
+    });
     const parsedDurations = rawSteps.map((st) => parseDurationDays(st.duration));
     const totalDurationWeight = Math.max(
       1,
@@ -365,6 +433,48 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
 
     const totalBudget = Math.max(0, Number(activeProject.budget) || 0);
 
+    // Calcul CPM (Critical Path Method) : Forward Pass & Backward Pass
+    const stepCount = rawSteps.length;
+    const projectEndDay = Math.max(
+      1,
+      stepSpans.reduce((maxD, sp) => Math.max(maxD, sp.end), 0)
+    );
+
+    // Predecessor & successor graph (Finish-to-Start or Finish-to-Start with lead time on sequential chain)
+    const successorsMap: number[][] = Array.from({ length: stepCount }, () => []);
+    for (let i = 1; i < stepCount; i++) {
+      // Check explicit start vs previous steps to build realistic blocking dependencies
+      let predIdx = i - 1;
+      for (let prev = i - 1; prev >= 0; prev--) {
+        if (stepSpans[prev].end <= stepSpans[i].start + Math.max(2, Math.round(stepSpans[prev].dur * 0.25))) {
+          predIdx = prev;
+          break;
+        }
+      }
+      successorsMap[predIdx].push(i);
+    }
+
+    const lateFinishArr = new Array<number>(stepCount).fill(projectEndDay);
+    const lateStartArr = new Array<number>(stepCount).fill(0);
+
+    for (let idx = stepCount - 1; idx >= 0; idx--) {
+      const span = stepSpans[idx];
+      const succs = successorsMap[idx];
+      let lf = projectEndDay;
+      if (succs.length > 0) {
+        lf = Math.min(
+          projectEndDay,
+          ...succs.map((sIdx) => {
+            // Preserve planned lead overlap when consecutive phases overlap slightly
+            const plannedLag = Math.max(0, span.end - stepSpans[sIdx].start);
+            return lateStartArr[sIdx] + plannedLag;
+          })
+        );
+      }
+      lateFinishArr[idx] = Math.max(span.end, lf);
+      lateStartArr[idx] = Math.max(span.start, lateFinishArr[idx] - span.dur);
+    }
+
     const computedSteps: ComputedGanttStep[] = rawSteps.map((st, idx) => {
       const span = stepSpans[idx];
       const explicitPct =
@@ -402,13 +512,20 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
       const isBehindSchedule =
         explicitPct < 100 && expectedProgressTodayPct - explicitPct >= 15;
 
-      // Critical path: longest duration phases, last phase, or phases with zero float
-      const nextStart = idx < stepSpans.length - 1 ? stepSpans[idx + 1].start : totalDays;
-      const slackDays = Math.max(0, nextStart - span.end);
+      const nextStart = idx < stepSpans.length - 1 ? stepSpans[idx + 1].start : projectEndDay;
+      const freeSlackDays = Math.max(0, nextStart - span.end);
+      const totalFloatDays = Math.max(0, lateStartArr[idx] - span.start);
       const isCriticalPath =
-        slackDays === 0 ||
+        totalFloatDays === 0 ||
         idx === rawSteps.length - 1 ||
-        span.dur >= Math.round(totalDurationWeight / Math.max(1, rawSteps.length));
+        span.end >= projectEndDay - 1;
+
+      const blockedPhaseNumbers = (successorsMap[idx] || []).map(
+        (sIdx) => Number(rawSteps[sIdx]?.phaseNumber) || sIdx + 1
+      );
+      const isBlockingTask =
+        explicitPct < 100 &&
+        (isCriticalPath || blockedPhaseNumbers.length > 0 && freeSlackDays === 0);
 
       // Check if leader has overlapping incomplete phases
       const leaderList = leaderSpansMap.get(tradeLeaderName) || [];
@@ -455,7 +572,14 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
         status,
         isMilestoneReached: explicitPct >= 100,
         isCriticalPath,
-        slackDays,
+        isBlockingTask,
+        blockedPhaseNumbers,
+        earlyStartDay: span.start,
+        earlyFinishDay: span.end,
+        lateStartDay: lateStartArr[idx],
+        lateFinishDay: lateFinishArr[idx],
+        totalFloatDays,
+        slackDays: freeSlackDays,
         dependsOnPhase: idx > 0 ? idx : null,
         isBehindSchedule,
         hasResourceConflict,
@@ -538,7 +662,11 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
       year: 'numeric',
     });
 
-    const criticalPhasesCount = computedSteps.filter((s) => s.isCriticalPath).length;
+    const criticalPhases = computedSteps.filter((s) => s.isCriticalPath);
+    const criticalPhasesCount = criticalPhases.length;
+    const blockingTasksCount = computedSteps.filter((s) => s.isBlockingTask).length;
+    const criticalChainSequence = criticalPhases.map((s) => `P${s.phaseNumber}`).join(' → ');
+    const cpmTotalDurationDays = projectEndDay;
     const behindScheduleCount = computedSteps.filter((s) => s.isBehindSchedule).length;
     const resourceConflictsCount = computedSteps.filter((s) => s.hasResourceConflict).length;
 
@@ -643,6 +771,9 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
       projectedDelayDays,
       projectedCompletionDateFormatted,
       criticalPhasesCount,
+      blockingTasksCount,
+      criticalChainSequence,
+      cpmTotalDurationDays,
       behindScheduleCount,
       resourceConflictsCount,
       tradeLeaders,
@@ -650,7 +781,7 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
       projectMilestones,
       recommendations,
     };
-  }, [activeProject, zoomScale]);
+  }, [activeProject, zoomScale, localStepOverrides]);
 
   const filteredSteps = useMemo(() => {
     return ganttData.steps.filter((s) => {
@@ -737,7 +868,7 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
     explicitStartDateIso?: string,
     explicitEndDateIso?: string
   ) => {
-    if (!activeProject || !onUpdateProject) return;
+    if (!activeProject) return;
     const clampedStart = Math.max(0, Math.round(nextStartDay));
     const clampedDur = Math.max(2, Math.round(nextDurationDays));
     const clampedPct = Math.max(0, Math.min(100, Math.round(nextProgressPct)));
@@ -756,6 +887,26 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
     const endIso = Number.isFinite(endDateObj.getTime())
       ? endDateObj.toISOString().slice(0, 10)
       : new Date(Date.now() + clampedDur * 86400000).toISOString().slice(0, 10);
+
+    const overrideKey = `${activeProject.id}::${phaseIndex}`;
+    setLocalStepOverrides((prev) => {
+      const next = {
+        ...prev,
+        [overrideKey]: {
+          startDayOffset: clampedStart,
+          durationDays: clampedDur,
+          startDate: startIso,
+          endDate: endIso,
+          progressPct: clampedPct,
+        },
+      };
+      try {
+        localStorage.setItem('mep_gantt_phase_overrides_v1', JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+      return next;
+    });
 
     const updatedSteps: ProjectExecutionStep[] = baseSteps.map((st, idx) =>
       idx === phaseIndex
@@ -789,18 +940,20 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
         ? 'active'
         : activeProject.status || 'planning';
 
-    const summaryMsg = `Phase P${phaseIndex + 1} replanifiée (${startIso} → ${endIso} · ${clampedDur}j · ${clampedPct}%)`;
+    const summaryMsg = `Phase P${phaseIndex + 1} replanifiée (${startIso} → ${endIso} · Durée : ${clampedDur}j · ${clampedPct}%)`;
     setLastGanttDragNotice(summaryMsg);
 
-    onUpdateProject(
-      {
-        ...activeProject,
-        structuredSteps: updatedSteps,
-        progress: weightedAvg,
-        status: nextStatus,
-      },
-      `Glisser-Déposer GANTT Interactif — ${summaryMsg}`
-    );
+    if (onUpdateProject) {
+      onUpdateProject(
+        {
+          ...activeProject,
+          structuredSteps: updatedSteps,
+          progress: weightedAvg,
+          status: nextStatus,
+        },
+        `Glisser-Déposer GANTT Interactif — ${summaryMsg}`
+      );
+    }
   };
 
   useEffect(() => {
@@ -1567,6 +1720,40 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="gantt-cpm-visualization-toggle"
+                onClick={() => setHighlightCpmOverlay((prev) => !prev)}
+                className={`px-3 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  highlightCpmOverlay
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-600 shadow-xs'
+                    : 'bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                }`}
+                title="Afficher le Chemin Critique (CPM) directement sur les barres du Gantt pour identifier les tâches bloquantes et les marges libres"
+              >
+                <Route className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {highlightCpmOverlay ? 'Masquer Chemin Critique (CPM)' : 'Visualiser Chemin Critique (CPM)'}
+                </span>
+              </button>
+
+              {highlightCpmOverlay && (
+                <button
+                  type="button"
+                  data-testid="gantt-isolate-cpm-only-btn"
+                  onClick={() => setShowCriticalPathOnly((prev) => !prev)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                    showCriticalPathOnly
+                      ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900'
+                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                  title="Isoler uniquement les phases situées sur le chemin critique CPM"
+                >
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span>{showCriticalPathOnly ? 'Voir toutes les phases' : 'Isoler bloquantes'}</span>
+                </button>
+              )}
+
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
@@ -1606,7 +1793,7 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                     key={mode.id}
                     type="button"
                     onClick={() => setZoomScale(mode.id)}
-                    className={`px-2 py-0.5 rounded text-[11px] font-bold transition-colors cursor-pointer ${
+                    className={`px-2 py-0.5 rounded text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                       zoomScale === mode.id
                         ? 'bg-indigo-600 text-white'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -1618,6 +1805,50 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
               </div>
             </div>
           </div>
+
+          {/* CPM Critical Path Summary Banner when CPM Visualization is active */}
+          {highlightCpmOverlay && (
+            <div
+              data-testid="gantt-cpm-summary-panel"
+              className="rounded-xl border border-rose-300 dark:border-rose-800/80 bg-rose-50/70 dark:bg-rose-950/30 p-3.5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertOctagon className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-2 text-xs">
+                    <span>Chemin Critique (CPM) Actif — Identification des Tâches Bloquantes</span>
+                    <span className="text-slate-400">·</span>
+                    <span className="font-mono text-rose-700 dark:text-rose-300 tabular-nums">
+                      Durée totale critique : {ganttData.cpmTotalDurationDays}j
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    Séquence critique :{' '}
+                    <strong className="font-mono text-rose-700 dark:text-rose-300">
+                      {ganttData.criticalChainSequence || 'Aucune phase critique'}
+                    </strong>{' '}
+                    — Tout retard sur une phase marquée{' '}
+                    <strong className="text-rose-700 dark:text-rose-300">BLOQUANT (marge 0j)</strong>{' '}
+                    décale directement la date de livraison finale du projet. Les barres en pointillés indiquent la marge disponible des tâches non critiques.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums shrink-0">
+                <div className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800">
+                  <span className="text-slate-500">Tâches bloquantes : </span>
+                  <strong className="text-rose-600 dark:text-rose-400">
+                    {ganttData.blockingTasksCount} / {ganttData.steps.length}
+                  </strong>
+                </div>
+                <div className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800">
+                  <span className="text-slate-500">Chemin critique : </span>
+                  <strong className="text-slate-900 dark:text-white">
+                    {ganttData.criticalPhasesCount} phase(s)
+                  </strong>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Project Milestones Strip (Jalons Clés 25% / 50% / 75% / 100%) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
@@ -1758,7 +1989,11 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                       : row.endDateFormatted;
 
                     const barColor =
-                      effectiveProgressPct >= 100
+                      highlightCpmOverlay && row.isCriticalPath
+                        ? effectiveProgressPct >= 100
+                          ? 'bg-emerald-600 border-emerald-700'
+                          : 'bg-rose-600 border-rose-700'
+                        : effectiveProgressPct >= 100
                         ? 'bg-emerald-600 border-emerald-700'
                         : row.isBehindSchedule
                         ? 'bg-rose-600 border-rose-700'
@@ -1767,18 +2002,39 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                         : 'bg-blue-600 border-blue-700';
 
                     const barTrackBg =
-                      effectiveProgressPct >= 100
+                      highlightCpmOverlay && row.isCriticalPath
+                        ? 'bg-rose-100 dark:bg-rose-950/70 border-rose-500 ring-2 ring-rose-500/70'
+                        : effectiveProgressPct >= 100
                         ? 'bg-emerald-100 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800'
                         : row.isBehindSchedule
                         ? 'bg-rose-100 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800'
                         : 'bg-indigo-100 dark:bg-indigo-950/60 border-indigo-300 dark:border-indigo-800';
 
+                    const isDimmedByCpm = highlightCpmOverlay && !row.isCriticalPath;
+                    const floatBarWidthPct =
+                      highlightCpmOverlay && !row.isCriticalPath && row.totalFloatDays > 0
+                        ? Math.max(
+                            2,
+                            Math.min(
+                              100 - (effectiveStartPct + effectiveWidthPct),
+                              (row.totalFloatDays / Math.max(1, ganttData.totalDays)) * 100
+                            )
+                          )
+                        : 0;
+
                     return (
                       <div
                         key={row.phaseNumber}
-                        className={`grid grid-cols-12 items-center transition-colors ${
+                        data-testid={`gantt-phase-row-${phaseIdx}`}
+                        data-cpm-critical={row.isCriticalPath ? 'true' : 'false'}
+                        data-cpm-blocking={row.isBlockingTask ? 'true' : 'false'}
+                        className={`grid grid-cols-12 items-center transition-all duration-150 ${
                           isDraggingThisPhase
                             ? 'bg-indigo-100/60 dark:bg-indigo-950/50 ring-1 ring-indigo-500'
+                            : highlightCpmOverlay && row.isBlockingTask
+                            ? 'bg-rose-50/75 dark:bg-rose-950/30'
+                            : isDimmedByCpm
+                            ? 'opacity-50 hover:opacity-95'
                             : 'hover:bg-indigo-50/30 dark:hover:bg-indigo-950/20'
                         }`}
                       >
@@ -1857,10 +2113,26 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                                   </span>
                                   {row.isCriticalPath && (
                                     <span
-                                      className="text-[10px] font-mono font-bold text-rose-600 dark:text-rose-400"
-                                      title="Phase située sur le Chemin Critique (Marge libre = 0j)"
+                                      className={`text-[10px] font-mono font-bold inline-flex items-center gap-1 ${
+                                        highlightCpmOverlay
+                                          ? 'text-rose-700 dark:text-rose-300'
+                                          : 'text-rose-600 dark:text-rose-400'
+                                      }`}
+                                      title={`Phase située sur le Chemin Critique CPM (Marge totale : ${row.totalFloatDays}j)`}
                                     >
-                                      [CPM]
+                                      {row.isBlockingTask && <Lock className="w-3 h-3 shrink-0" />}
+                                      <span>
+                                        {row.isBlockingTask
+                                          ? highlightCpmOverlay
+                                            ? 'BLOQUANT · CPM (0j marge)'
+                                            : '[CPM · BLOQUANT]'
+                                          : '[CPM]'}
+                                      </span>
+                                    </span>
+                                  )}
+                                  {highlightCpmOverlay && !row.isCriticalPath && (
+                                    <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                      Marge +{row.totalFloatDays}j
                                     </span>
                                   )}
                                   <span
@@ -1962,78 +2234,139 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                                 </span>
                               </div>
 
-                              {/* Direct Date & Progress Quick Controls */}
-                              {onUpdateProject && (
-                                <div className="pt-1 flex flex-wrap items-center gap-2 text-[10px]">
-                                  <label className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 font-mono">
-                                    <span>Du</span>
-                                    <input
-                                      type="date"
-                                      value={row.startDateIso}
-                                      onChange={(e) => {
-                                        const newStartStr = e.target.value;
-                                        if (!newStartStr) return;
-                                        const newStartMs = new Date(`${newStartStr}T00:00:00`).getTime();
-                                        if (!Number.isFinite(newStartMs)) return;
-                                        const nextOffsetDays = Math.max(
-                                          0,
-                                          Math.round((newStartMs - ganttData.projectStartTime) / 86400000)
-                                        );
-                                        handleUpdatePhaseScheduleAndProgress(
-                                          phaseIdx,
-                                          nextOffsetDays,
-                                          effectiveDurationDays,
-                                          effectiveProgressPct,
-                                          newStartStr
-                                        );
-                                      }}
-                                      className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-mono text-slate-800 dark:text-slate-200"
-                                    />
-                                  </label>
-                                  <label className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 font-mono">
-                                    <span>Au</span>
-                                    <input
-                                      type="date"
-                                      value={row.endDateIso}
-                                      onChange={(e) => {
-                                        const newEndStr = e.target.value;
-                                        if (!newEndStr) return;
-                                        const newEndMs = new Date(`${newEndStr}T00:00:00`).getTime();
-                                        const startMs = new Date(`${row.startDateIso}T00:00:00`).getTime();
-                                        if (!Number.isFinite(newEndMs) || !Number.isFinite(startMs)) return;
-                                        const nextDur = Math.max(
-                                          2,
-                                          Math.round((newEndMs - startMs) / 86400000)
-                                        );
-                                        handleUpdatePhaseScheduleAndProgress(
-                                          phaseIdx,
-                                          effectiveStartDay,
-                                          nextDur,
-                                          effectiveProgressPct,
-                                          row.startDateIso,
-                                          newEndStr
-                                        );
-                                      }}
-                                      className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-mono text-slate-800 dark:text-slate-200"
-                                    />
-                                  </label>
-                                  <div className="inline-flex items-center gap-1.5 ml-auto">
-                                    <span className="text-slate-400 font-mono text-[9px]">Glisser %</span>
-                                    <input
-                                      type="range"
-                                      min={0}
-                                      max={100}
-                                      step={5}
-                                      value={effectiveProgressPct}
-                                      onChange={(e) =>
-                                        handleUpdatePhaseProgress(phaseIdx, Number(e.target.value))
-                                      }
-                                      className="w-16 h-1.5 accent-indigo-600 cursor-pointer"
-                                      title="Faire glisser pour ajuster la progression de la phase"
-                                    />
-                                  </div>
+                              {/* Direct Date, Duration Drag Slider & Progress Quick Controls */}
+                              <div className="pt-1 flex flex-wrap items-center gap-2 text-[10px]">
+                                <label className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 font-mono">
+                                  <span>Du</span>
+                                  <input
+                                    type="date"
+                                    value={row.startDateIso}
+                                    onChange={(e) => {
+                                      const newStartStr = e.target.value;
+                                      if (!newStartStr) return;
+                                      const newStartMs = new Date(`${newStartStr}T00:00:00`).getTime();
+                                      if (!Number.isFinite(newStartMs)) return;
+                                      const nextOffsetDays = Math.max(
+                                        0,
+                                        Math.round((newStartMs - ganttData.projectStartTime) / 86400000)
+                                      );
+                                      handleUpdatePhaseScheduleAndProgress(
+                                        phaseIdx,
+                                        nextOffsetDays,
+                                        effectiveDurationDays,
+                                        effectiveProgressPct,
+                                        newStartStr
+                                      );
+                                    }}
+                                    className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-mono text-slate-800 dark:text-slate-200"
+                                  />
+                                </label>
+                                <label className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400 font-mono">
+                                  <span>Au</span>
+                                  <input
+                                    type="date"
+                                    value={row.endDateIso}
+                                    onChange={(e) => {
+                                      const newEndStr = e.target.value;
+                                      if (!newEndStr) return;
+                                      const newEndMs = new Date(`${newEndStr}T00:00:00`).getTime();
+                                      const startMs = new Date(`${row.startDateIso}T00:00:00`).getTime();
+                                      if (!Number.isFinite(newEndMs) || !Number.isFinite(startMs)) return;
+                                      const nextDur = Math.max(
+                                        2,
+                                        Math.round((newEndMs - startMs) / 86400000)
+                                      );
+                                      handleUpdatePhaseScheduleAndProgress(
+                                        phaseIdx,
+                                        effectiveStartDay,
+                                        nextDur,
+                                        effectiveProgressPct,
+                                        row.startDateIso,
+                                        newEndStr
+                                      );
+                                    }}
+                                    className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[10px] font-mono text-slate-800 dark:text-slate-200"
+                                  />
+                                </label>
+
+                                {/* Contrôle direct de la durée par glisser-déposer et boutons rapides */}
+                                <div className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/40 px-1.5 py-0.5">
+                                  <span className="text-[9px] font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                                    Durée:
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleUpdatePhaseScheduleAndProgress(
+                                        phaseIdx,
+                                        effectiveStartDay,
+                                        Math.max(2, effectiveDurationDays - 1),
+                                        effectiveProgressPct
+                                      )
+                                    }
+                                    className="px-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono font-bold text-slate-700 dark:text-slate-200 hover:bg-indigo-100 cursor-pointer"
+                                    title="Réduire la durée de 1 jour"
+                                  >
+                                    -1j
+                                  </button>
+                                  <input
+                                    type="range"
+                                    min={2}
+                                    max={90}
+                                    step={1}
+                                    value={Math.min(90, Math.max(2, effectiveDurationDays))}
+                                    onChange={(e) =>
+                                      handleUpdatePhaseScheduleAndProgress(
+                                        phaseIdx,
+                                        effectiveStartDay,
+                                        Number(e.target.value),
+                                        effectiveProgressPct
+                                      )
+                                    }
+                                    className="w-16 h-1.5 accent-indigo-600 cursor-ew-resize"
+                                    title={`Glisser pour modifier directement la durée de la phase (${effectiveDurationDays} jours)`}
+                                  />
+                                  <span className="font-mono font-extrabold text-indigo-800 dark:text-indigo-200 min-w-[26px] text-center">
+                                    {effectiveDurationDays}j
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleUpdatePhaseScheduleAndProgress(
+                                        phaseIdx,
+                                        effectiveStartDay,
+                                        effectiveDurationDays + 1,
+                                        effectiveProgressPct
+                                      )
+                                    }
+                                    className="px-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 font-mono font-bold text-slate-700 dark:text-slate-200 hover:bg-indigo-100 cursor-pointer"
+                                    title="Augmenter la durée de 1 jour"
+                                  >
+                                    +1j
+                                  </button>
                                 </div>
-                              )}
+
+                                <div className="inline-flex items-center gap-1.5 ml-auto">
+                                  <span className="text-slate-400 font-mono text-[9px]">Glisser %</span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={100}
+                                    step={5}
+                                    value={effectiveProgressPct}
+                                    onChange={(e) =>
+                                      handleUpdatePhaseScheduleAndProgress(
+                                        phaseIdx,
+                                        effectiveStartDay,
+                                        effectiveDurationDays,
+                                        Number(e.target.value)
+                                      )
+                                    }
+                                    className="w-14 h-1.5 accent-emerald-600 cursor-pointer"
+                                    title="Faire glisser pour ajuster la progression de la phase"
+                                  />
+                                </div>
+                              </div>
                             </>
                           )}
                         </div>
@@ -2060,23 +2393,55 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                             className="relative w-full h-10 flex items-center"
                             data-gantt-track="true"
                           >
-                            {/* Dependency Connector Arrow from previous phase */}
+                            {/* Dependency Connector Arrow from previous phase (highlighted in crimson along CPM path) */}
                             {row.dependsOnPhase && effectiveStartPct > 3 && (
                               <div
-                                className="absolute h-0.5 bg-indigo-400/60 dark:bg-indigo-500/50 pointer-events-none flex items-center justify-end"
+                                className={`absolute pointer-events-none flex items-center justify-end ${
+                                  highlightCpmOverlay && row.isCriticalPath
+                                    ? 'h-1 bg-rose-600 dark:bg-rose-400 z-20'
+                                    : 'h-0.5 bg-indigo-400/60 dark:bg-indigo-500/50'
+                                }`}
                                 style={{
                                   left: `${Math.max(0, effectiveStartPct - 4)}%`,
                                   width: '4%',
                                 }}
+                                title={
+                                  highlightCpmOverlay && row.isCriticalPath
+                                    ? `Chaîne bloquante CPM : Phase P${row.dependsOnPhase} → P${row.phaseNumber}`
+                                    : undefined
+                                }
                               >
-                                <ArrowRight className="w-2.5 h-2.5 text-indigo-500 -mr-1" />
+                                <ArrowRight
+                                  className={`-mr-1 ${
+                                    highlightCpmOverlay && row.isCriticalPath
+                                      ? 'w-3.5 h-3.5 text-rose-600 dark:text-rose-400'
+                                      : 'w-2.5 h-2.5 text-indigo-500'
+                                  }`}
+                                />
+                              </div>
+                            )}
+
+                            {/* Total Float (Marge Totale disponible) Ghost Bar when CPM Visualization is enabled on non-critical tasks */}
+                            {floatBarWidthPct > 0 && (
+                              <div
+                                data-testid={`gantt-float-bar-${phaseIdx}`}
+                                className="absolute h-5 rounded-r-md border border-dashed border-slate-400/80 dark:border-slate-500/70 bg-slate-200/50 dark:bg-slate-800/40 flex items-center justify-end pr-1.5 pointer-events-none z-0"
+                                style={{
+                                  left: `${effectiveStartPct + effectiveWidthPct}%`,
+                                  width: `${floatBarWidthPct}%`,
+                                }}
+                                title={`Marge totale disponible : +${row.totalFloatDays} jour(s) avant impact sur la livraison finale`}
+                              >
+                                <span className="font-mono text-[9px] font-bold text-slate-600 dark:text-slate-300 tabular-nums truncate">
+                                  +{row.totalFloatDays}j
+                                </span>
                               </div>
                             )}
 
                             {/* Positioned Interactive Drag-and-Drop GANTT Bar */}
                             <div
+                              data-testid={`gantt-phase-bar-${phaseIdx}`}
                               onPointerDown={(e) => {
-                                if (!onUpdateProject) return;
                                 const trackEl = e.currentTarget.parentElement;
                                 const trackWidthPx = trackEl?.getBoundingClientRect().width || 500;
                                 setDragState({
@@ -2092,9 +2457,7 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                                   previewProgressPct: row.progressPct,
                                 });
                               }}
-                              className={`group/bar absolute h-8 rounded-lg border shadow-xs overflow-visible flex items-center ${
-                                onUpdateProject ? 'cursor-grab active:cursor-grabbing' : ''
-                              } ${
+                              className={`group/bar absolute h-8 rounded-lg border shadow-xs overflow-visible flex items-center cursor-grab active:cursor-grabbing ${
                                 isDraggingThisPhase
                                   ? 'ring-2 ring-indigo-500 shadow-md z-30'
                                   : 'transition-all duration-150'
@@ -2103,36 +2466,35 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                                 left: `${effectiveStartPct}%`,
                                 width: `${effectiveWidthPct}%`,
                               }}
-                              title={`Glisser pour déplacer les dates | Phase ${row.phaseNumber}: ${row.title} | ${effectiveStartDateFormatted} → ${effectiveEndDateFormatted} (${effectiveDurationDays}j) | Avancement: ${effectiveProgressPct}%`}
+                              title={`Glisser pour déplacer les dates ou tirer les poignées ◄ / ► pour modifier la durée | Phase ${row.phaseNumber}: ${row.title} | ${effectiveStartDateFormatted} → ${effectiveEndDateFormatted} (${effectiveDurationDays}j) | Avancement: ${effectiveProgressPct}%`}
                             >
                               {/* Left Resize Handle (Change Start Date & Duration) */}
-                              {onUpdateProject && (
-                                <div
-                                  onPointerDown={(e) => {
-                                    e.stopPropagation();
-                                    const trackEl =
-                                      e.currentTarget.parentElement?.parentElement;
-                                    const trackWidthPx =
-                                      trackEl?.getBoundingClientRect().width || 500;
-                                    setDragState({
-                                      phaseIndex: phaseIdx,
-                                      mode: 'resize_left',
-                                      initialClientX: e.clientX,
-                                      trackWidthPx,
-                                      initialStartDay: row.startDay,
-                                      initialDurationDays: row.durationDays,
-                                      initialProgressPct: row.progressPct,
-                                      previewStartDay: row.startDay,
-                                      previewDurationDays: row.durationDays,
-                                      previewProgressPct: row.progressPct,
-                                    });
-                                  }}
-                                  className="absolute left-0 top-0 bottom-0 w-2.5 cursor-ew-resize z-20 flex items-center justify-center rounded-l-lg bg-slate-900/15 hover:bg-indigo-600/80 transition-colors"
-                                  title="Tirer vers la gauche ou la droite pour modifier la date de début"
-                                >
-                                  <span className="w-0.5 h-3.5 bg-white/80 rounded-full" />
-                                </div>
-                              )}
+                              <div
+                                data-testid={`gantt-phase-resize-left-${phaseIdx}`}
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  const trackEl =
+                                    e.currentTarget.parentElement?.parentElement;
+                                  const trackWidthPx =
+                                    trackEl?.getBoundingClientRect().width || 500;
+                                  setDragState({
+                                    phaseIndex: phaseIdx,
+                                    mode: 'resize_left',
+                                    initialClientX: e.clientX,
+                                    trackWidthPx,
+                                    initialStartDay: row.startDay,
+                                    initialDurationDays: row.durationDays,
+                                    initialProgressPct: row.progressPct,
+                                    previewStartDay: row.startDay,
+                                    previewDurationDays: row.durationDays,
+                                    previewProgressPct: row.progressPct,
+                                  });
+                                }}
+                                className="absolute left-0 top-0 bottom-0 w-3.5 cursor-ew-resize z-20 flex items-center justify-center rounded-l-lg bg-slate-900/35 hover:bg-indigo-600 text-white text-[8px] font-mono font-bold transition-colors"
+                                title="Glisser-déposer vers la gauche ou la droite pour modifier la date de début et la durée de la phase"
+                              >
+                                ◄
+                              </div>
 
                               {/* Inner progress fill */}
                               <div
@@ -2143,41 +2505,39 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                               />
 
                               {/* Interactive Draggable Progress Thumb Inside Bar */}
-                              {onUpdateProject && (
-                                <div
-                                  onPointerDown={(e) => {
-                                    e.stopPropagation();
-                                    const trackEl =
-                                      e.currentTarget.parentElement?.parentElement;
-                                    const trackWidthPx =
-                                      trackEl?.getBoundingClientRect().width || 500;
-                                    setDragState({
-                                      phaseIndex: phaseIdx,
-                                      mode: 'progress',
-                                      initialClientX: e.clientX,
-                                      trackWidthPx,
-                                      initialStartDay: row.startDay,
-                                      initialDurationDays: row.durationDays,
-                                      initialProgressPct: row.progressPct,
-                                      previewStartDay: row.startDay,
-                                      previewDurationDays: row.durationDays,
-                                      previewProgressPct: row.progressPct,
-                                    });
-                                  }}
-                                  style={{
-                                    left: `calc(${Math.max(4, Math.min(96, effectiveProgressPct))}% - 7px)`,
-                                  }}
-                                  className="absolute -top-1.5 -bottom-1.5 w-3.5 cursor-ew-resize z-30 flex items-center justify-center group/prog"
-                                  title={`Glisser horizontalement pour ajuster la progression (${effectiveProgressPct}%)`}
-                                >
-                                  <span className="w-3 h-5 rounded bg-white dark:bg-slate-900 border-2 border-indigo-600 dark:border-indigo-400 shadow-sm flex items-center justify-center text-[7px] font-mono font-extrabold text-indigo-700 dark:text-indigo-300 group-hover/prog:scale-110 transition-transform">
-                                    %
-                                  </span>
-                                </div>
-                              )}
+                              <div
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  const trackEl =
+                                    e.currentTarget.parentElement?.parentElement;
+                                  const trackWidthPx =
+                                    trackEl?.getBoundingClientRect().width || 500;
+                                  setDragState({
+                                    phaseIndex: phaseIdx,
+                                    mode: 'progress',
+                                    initialClientX: e.clientX,
+                                    trackWidthPx,
+                                    initialStartDay: row.startDay,
+                                    initialDurationDays: row.durationDays,
+                                    initialProgressPct: row.progressPct,
+                                    previewStartDay: row.startDay,
+                                    previewDurationDays: row.durationDays,
+                                    previewProgressPct: row.progressPct,
+                                  });
+                                }}
+                                style={{
+                                  left: `calc(${Math.max(6, Math.min(94, effectiveProgressPct))}% - 7px)`,
+                                }}
+                                className="absolute -top-1.5 -bottom-1.5 w-3.5 cursor-ew-resize z-30 flex items-center justify-center group/prog"
+                                title={`Glisser horizontalement pour ajuster la progression (${effectiveProgressPct}%)`}
+                              >
+                                <span className="w-3 h-5 rounded bg-white dark:bg-slate-900 border-2 border-indigo-600 dark:border-indigo-400 shadow-sm flex items-center justify-center text-[7px] font-mono font-extrabold text-indigo-700 dark:text-indigo-300 group-hover/prog:scale-110 transition-transform">
+                                  %
+                                </span>
+                              </div>
 
                               {/* Bar Label Overlay */}
-                              <div className="absolute inset-0 px-3 flex items-center justify-between gap-1 text-[10px] font-bold pointer-events-none overflow-hidden">
+                              <div className="absolute inset-0 px-4 flex items-center justify-between gap-1 text-[10px] font-bold pointer-events-none overflow-hidden">
                                 <span
                                   className={`truncate ${
                                     effectiveProgressPct > 45
@@ -2200,38 +2560,37 @@ export const ProjectGanttChart: React.FC<ProjectGanttChartProps> = ({
                               </div>
 
                               {/* Right Resize Handle (Change Duration & End Date) */}
-                              {onUpdateProject && (
-                                <div
-                                  onPointerDown={(e) => {
-                                    e.stopPropagation();
-                                    const trackEl =
-                                      e.currentTarget.parentElement?.parentElement;
-                                    const trackWidthPx =
-                                      trackEl?.getBoundingClientRect().width || 500;
-                                    setDragState({
-                                      phaseIndex: phaseIdx,
-                                      mode: 'resize_right',
-                                      initialClientX: e.clientX,
-                                      trackWidthPx,
-                                      initialStartDay: row.startDay,
-                                      initialDurationDays: row.durationDays,
-                                      initialProgressPct: row.progressPct,
-                                      previewStartDay: row.startDay,
-                                      previewDurationDays: row.durationDays,
-                                      previewProgressPct: row.progressPct,
-                                    });
-                                  }}
-                                  className="absolute right-0 top-0 bottom-0 w-2.5 cursor-ew-resize z-20 flex items-center justify-center rounded-r-lg bg-slate-900/15 hover:bg-indigo-600/80 transition-colors"
-                                  title="Tirer vers la droite ou la gauche pour ajuster la durée et la date de fin"
-                                >
-                                  <span className="w-0.5 h-3.5 bg-white/80 rounded-full" />
-                                </div>
-                              )}
+                              <div
+                                data-testid={`gantt-phase-resize-right-${phaseIdx}`}
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  const trackEl =
+                                    e.currentTarget.parentElement?.parentElement;
+                                  const trackWidthPx =
+                                    trackEl?.getBoundingClientRect().width || 500;
+                                  setDragState({
+                                    phaseIndex: phaseIdx,
+                                    mode: 'resize_right',
+                                    initialClientX: e.clientX,
+                                    trackWidthPx,
+                                    initialStartDay: row.startDay,
+                                    initialDurationDays: row.durationDays,
+                                    initialProgressPct: row.progressPct,
+                                    previewStartDay: row.startDay,
+                                    previewDurationDays: row.durationDays,
+                                    previewProgressPct: row.progressPct,
+                                  });
+                                }}
+                                className="absolute right-0 top-0 bottom-0 w-3.5 cursor-ew-resize z-20 flex items-center justify-center rounded-r-lg bg-slate-900/35 hover:bg-indigo-600 text-white text-[8px] font-mono font-bold transition-colors"
+                                title="Glisser-déposer vers la droite ou la gauche pour modifier la durée et la date de fin de la phase"
+                              >
+                                ►
+                              </div>
 
                               {/* Floating Live Tooltip while Dragging */}
                               {isDraggingThisPhase && (
                                 <div className="absolute -top-7 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded bg-slate-900 text-white font-mono text-[10px] font-bold whitespace-nowrap shadow-lg z-40 pointer-events-none">
-                                  {effectiveStartDateFormatted} → {effectiveEndDateFormatted} ({effectiveDurationDays}j) · {effectiveProgressPct}%
+                                  {effectiveStartDateFormatted} → {effectiveEndDateFormatted} (Durée : {effectiveDurationDays}j) · {effectiveProgressPct}%
                                 </div>
                               )}
                             </div>

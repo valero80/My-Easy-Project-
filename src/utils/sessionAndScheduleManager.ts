@@ -592,8 +592,8 @@ export function isTerminalLockFresh(lock?: TerminalSessionLockRecord | null): bo
   if (lock.remotelyDisconnectedAt) return false;
   const lastMs = new Date(lock.lastHeartbeatAt || lock.connectedAt || 0).getTime();
   if (!Number.isFinite(lastMs)) return false;
-  // Un compte n'est considéré ouvert et en cours d'exploitation que si son battement de cœur temps réel date de moins de 22 secondes
-  return Date.now() - lastMs < 22 * 1000;
+  // Un compte est considéré ouvert et en cours d'exploitation si son dernier heartbeat date de moins de 90 secondes
+  return Date.now() - lastMs < 90 * 1000;
 }
 
 export function checkTerminalSessionConflict(account: {
@@ -1509,6 +1509,115 @@ export function setEnterpriseNetworkStatusOverride(
   return next;
 }
 
+export interface ServerOnlineEnterprisesOverview {
+  serverTimestamp: string;
+  totalEnterprisesCount: number;
+  onlineEnterprisesCount: number;
+  totalConnectedUsersCount: number;
+  enterprises: Array<Record<string, any>>;
+  onlineEnterprises: Array<Record<string, any>>;
+  activeLocks: TerminalSessionLockRecord[];
+  networkStates: Record<string, EnterpriseNetworkDiagnosticsRecord>;
+  digitalIdentities: Array<Record<string, any>>;
+  enterpriseRegistry: Record<string, any>;
+  accounts: Array<Record<string, any>>;
+  fetchedAtMs: number;
+}
+
+let serverOnlineOverviewCache: ServerOnlineEnterprisesOverview | null = null;
+let serverOnlineFetchInFlight: Promise<ServerOnlineEnterprisesOverview | null> | null = null;
+
+export function getCachedServerOnlineOverview(): ServerOnlineEnterprisesOverview | null {
+  return serverOnlineOverviewCache;
+}
+
+export async function fetchLiveOnlineEnterprisesFromServers(
+  force = false
+): Promise<ServerOnlineEnterprisesOverview | null> {
+  if (
+    !force &&
+    serverOnlineOverviewCache &&
+    Date.now() - serverOnlineOverviewCache.fetchedAtMs < 3500
+  ) {
+    return serverOnlineOverviewCache;
+  }
+  if (serverOnlineFetchInFlight) {
+    return serverOnlineFetchInFlight;
+  }
+
+  serverOnlineFetchInFlight = (async () => {
+    try {
+      const res = await fetch('/api/servers/online-enterprises', {
+        method: 'GET',
+        headers: { 'Cache-Control': 'no-cache' },
+      });
+      if (!res.ok) return serverOnlineOverviewCache;
+      const data = await res.json();
+      if (!data || !data.ok) return serverOnlineOverviewCache;
+
+      const overview: ServerOnlineEnterprisesOverview = {
+        serverTimestamp: data.serverTimestamp || new Date().toISOString(),
+        totalEnterprisesCount: Number(data.totalEnterprisesCount || 0),
+        onlineEnterprisesCount: Number(data.onlineEnterprisesCount || 0),
+        totalConnectedUsersCount: Number(data.totalConnectedUsersCount || 0),
+        enterprises: Array.isArray(data.enterprises) ? data.enterprises : [],
+        onlineEnterprises: Array.isArray(data.onlineEnterprises) ? data.onlineEnterprises : [],
+        activeLocks: Array.isArray(data.activeLocks) ? data.activeLocks : [],
+        networkStates:
+          data.networkStates && typeof data.networkStates === 'object' ? data.networkStates : {},
+        digitalIdentities: Array.isArray(data.digitalIdentities) ? data.digitalIdentities : [],
+        enterpriseRegistry:
+          data.enterpriseRegistry && typeof data.enterpriseRegistry === 'object'
+            ? data.enterpriseRegistry
+            : {},
+        accounts: Array.isArray(data.accounts) ? data.accounts : [],
+        fetchedAtMs: Date.now(),
+      };
+      serverOnlineOverviewCache = overview;
+
+      if (typeof window !== 'undefined') {
+        try {
+          if (overview.digitalIdentities.length > 0) {
+            const rawDid = localStorage.getItem('mep_servers_digital_identities_v1');
+            const parsedDid = rawDid ? JSON.parse(rawDid) : {};
+            const nextDid = { ...(parsedDid && typeof parsedDid === 'object' ? parsedDid : {}) };
+            for (const rec of overview.digitalIdentities) {
+              if (rec && rec.tenantId) {
+                nextDid[rec.tenantId] = rec;
+              }
+            }
+            localStorage.setItem('mep_servers_digital_identities_v1', JSON.stringify(nextDid));
+          }
+          if (Object.keys(overview.enterpriseRegistry).length > 0) {
+            const rawReg = localStorage.getItem('mep_enterprise_registry_v3');
+            const parsedReg = rawReg ? JSON.parse(rawReg) : {};
+            const nextReg = { ...(parsedReg && typeof parsedReg === 'object' ? parsedReg : {}) };
+            for (const [tId, ent] of Object.entries(overview.enterpriseRegistry)) {
+              if (tId && ent && typeof ent === 'object') {
+                nextReg[tId] = { ...(nextReg[tId] || {}), ...ent };
+              }
+            }
+            const serializedReg = JSON.stringify(nextReg);
+            localStorage.setItem('mep_enterprise_registry_v3', serializedReg);
+            localStorage.setItem('mep_enterprise_registry_permanent_backup', serializedReg);
+          }
+        } catch {
+          // ignore storage quota errors
+        }
+        window.dispatchEvent(new CustomEvent('mep-subscription-updated'));
+      }
+
+      return overview;
+    } catch {
+      return serverOnlineOverviewCache;
+    } finally {
+      serverOnlineFetchInFlight = null;
+    }
+  })();
+
+  return serverOnlineFetchInFlight;
+}
+
 export function getEnterpriseNetworkStateAndConnectedUsers(params: {
   tenantId: string;
   companyName?: string;
@@ -1523,7 +1632,17 @@ export function getEnterpriseNetworkStateAndConnectedUsers(params: {
   connectedUsers: TerminalSessionLockRecord[];
 } {
   const { tenantId, companyName, isu, fallbackIsOnline } = params;
-  const allLocks = Object.values(readAllTerminalLocks()).filter((l) => isTerminalLockFresh(l));
+  const localLocks = Object.values(readAllTerminalLocks()).filter((l) => isTerminalLockFresh(l));
+  const serverLocks = (serverOnlineOverviewCache?.activeLocks || []).filter((l) =>
+    isTerminalLockFresh(l)
+  );
+  const locksMap = new Map<string, TerminalSessionLockRecord>();
+  for (const l of [...localLocks, ...serverLocks]) {
+    if (!l || !l.accountId) continue;
+    const dedupKey = `${l.accountId}::${l.terminalId || 'default'}`;
+    locksMap.set(dedupKey, l);
+  }
+  const allLocks = Array.from(locksMap.values());
 
   const normName = String(companyName || '')
     .trim()
@@ -1586,7 +1705,10 @@ export function getEnterpriseNetworkStateAndConnectedUsers(params: {
     // ignore
   }
 
-  const allDiag = readEnterpriseNetworkDiagnostics();
+  const allDiag = {
+    ...readEnterpriseNetworkDiagnostics(),
+    ...(serverOnlineOverviewCache?.networkStates || {}),
+  };
   const diag = allDiag[tenantId];
   const hasConnectedUsers = connectedUsers.length > 0 || Boolean(fallbackIsOnline);
 
